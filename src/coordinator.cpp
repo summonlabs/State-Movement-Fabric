@@ -1247,15 +1247,24 @@ void Coordinator::worker_loop() {
       }
       id = queue_.front();
       queue_.pop_front();
+      // Counted while the queue mutex is still held: wait_for_idle() tests an
+      // empty queue and a zero count under this mutex, and a movement that had
+      // left the queue but was not counted yet let it return while the
+      // movement was about to run.
+      active_movements_.fetch_add(1, std::memory_order_acq_rel);
     }
 
-    active_movements_.fetch_add(1, std::memory_order_acq_rel);
     const Status status = drive_movement(id);
     if (!status.ok()) {
       log_message(LogLevel::DEBUG, "coordinator",
                   "movement " + id.hex().substr(0, 12) + " ended: " + status.to_string());
     }
-    active_movements_.fetch_sub(1, std::memory_order_acq_rel);
+    // Lowered under the queue mutex, so the notification cannot fall between
+    // wait_for_idle()'s test and its wait and be lost.
+    {
+      std::lock_guard<std::mutex> lock(queue_mutex_);
+      active_movements_.fetch_sub(1, std::memory_order_acq_rel);
+    }
     idle_cv_.notify_all();
   }
 }
@@ -1733,6 +1742,13 @@ Status Coordinator::request_shutdown() {
       (void)status;
     }
   }
+  // The workers, wait_for_idle() and run() test the stop flag under queue_mutex_
+  // or wake_mutex_ before they wait. Passing through each mutex after the flag
+  // is set keeps a notification from falling between a thread's test and its
+  // wait, where it was lost: a worker was then joined forever, and run() never
+  // returned.
+  { std::lock_guard<std::mutex> lock(queue_mutex_); }
+  { std::lock_guard<std::mutex> lock(wake_mutex_); }
   queue_cv_.notify_all();
   idle_cv_.notify_all();
   wake_.notify_all();

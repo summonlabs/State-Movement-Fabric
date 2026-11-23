@@ -296,6 +296,12 @@ Status EndpointAgent::request_shutdown() {
       (void)ended;
     }
   }
+  // The workers and run() test the stop flag under queue_mutex_ or wake_mutex_
+  // before they wait. Passing through each mutex after the flag is set keeps a
+  // notification from falling between a thread's test and its wait, where it
+  // was lost.
+  { std::lock_guard<std::mutex> lock(queue_mutex_); }
+  { std::lock_guard<std::mutex> lock(wake_mutex_); }
   queue_cv_.notify_all();
   wake_.notify_all();
   return Status::success();
