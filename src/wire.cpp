@@ -1364,6 +1364,8 @@ void DataBegin::encode(CanonicalEncoder& encoder) const {
   object.encode(encoder);
   encoder.text(destination.value());
   write_incarnation(encoder, destination_incarnation);
+  encoder.u32(resume_from_chunk);
+  encoder.u64(resume_from_offset);
 }
 
 Result<DataBegin> DataBegin::decode(CanonicalDecoder& decoder) {
@@ -1398,6 +1400,14 @@ Result<DataBegin> DataBegin::decode(CanonicalDecoder& decoder) {
   const auto incarnation = read_incarnation<DestinationIncarnationTag>(decoder);
   if (!incarnation.ok()) return incarnation.status();
   message.destination_incarnation = incarnation.value();
+
+  const auto resume_chunk = decoder.u32();
+  if (!resume_chunk.ok()) return resume_chunk.status();
+  message.resume_from_chunk = resume_chunk.value();
+
+  const auto resume_offset = decoder.u64();
+  if (!resume_offset.ok()) return resume_offset.status();
+  message.resume_from_offset = resume_offset.value();
 
   const Status status = message.validate();
   if (!status.ok()) return status;

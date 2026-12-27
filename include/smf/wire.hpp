@@ -456,7 +456,7 @@ struct CleanupResult {
 // ---------------------------------------------------------------------------
 
 struct DataBegin {
-  static constexpr std::string_view kDomain = "SMF-MSG-DATA-BEGIN-v1";
+  static constexpr std::string_view kDomain = "SMF-MSG-DATA-BEGIN-v2";
 
   Digest nonce;
   MovementId movement_id;

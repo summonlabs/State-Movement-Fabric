@@ -4,9 +4,11 @@
 #include "smf/endpoint_agent.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <future>
+#include <limits>
 #include <system_error>
 
 #include "file_utils.hpp"
@@ -25,8 +27,25 @@ namespace {
 // a registerable endpoint id at the coordinator.
 constexpr std::string_view kLocalOrigin = "local-origin";
 
-[[nodiscard]] std::string hex_prefix(const FixedId<MovementIdTag, 16>& id) {
-  return id.hex().substr(0, 12);
+
+
+// Whether an incarnation a grant names is the process that presents itself.
+template <class Bound, class Identity>
+[[nodiscard]] bool names_process(const Bound& bound, const Identity& process) {
+  return bound.boot() == process.boot && bound.epoch() == process.epoch;
+}
+
+[[nodiscard]] Result<Digest> digest_file(const std::filesystem::path& path) {
+  FileHandle handle;
+  SMF_RETURN_IF_ERROR(handle.open(path, false));
+  Sha256 hasher;
+  Bytes buffer(1U << 20);
+  for (;;) {
+    const auto read = handle.read(ByteSpan(buffer.data(), buffer.size()));
+    if (!read.ok()) return read.status();
+    hasher.update(ByteView(buffer.data(), read.value()));
+    if (read.value() < buffer.size()) return hasher.finalize();
+  }
 }
 
 [[nodiscard]] Digest capability_digest_for(const EndpointId& endpoint, const std::string& capability,
@@ -103,6 +122,7 @@ Result<std::unique_ptr<EndpointAgent>> EndpointAgent::start(const EndpointAgentC
 
   auto agent = std::unique_ptr<EndpointAgent>(new EndpointAgent());
   agent->config_ = config;
+  agent->window_.store(config.policy.max_inflight_chunks);
 
   SMF_RETURN_IF_ERROR(agent->open_store());
 
@@ -114,9 +134,11 @@ Result<std::unique_ptr<EndpointAgent>> EndpointAgent::start(const EndpointAgentC
     Bytes buffer;
     SMF_RETURN_IF_ERROR(read_entire_file(epoch_path, buffer, 64));
     std::string text(smf::as_string_view(smf::as_bytes(buffer)));
-    for (const char c : text) {
-      if (c < '0' || c > '9') break;
-      epoch = (epoch * 10U) + static_cast<std::uint64_t>(c - '0');
+    // Starting again at one would hand out an incarnation that existed before.
+    const auto parsed = std::from_chars(text.data(), text.data() + text.size(), epoch);
+    if (text.empty() || parsed.ec != std::errc() || parsed.ptr != text.data() + text.size() ||
+        epoch == (std::numeric_limits<std::uint64_t>::max)()) {
+      return Status(ReasonCode::STORE_CORRUPT, "the recorded incarnation epoch is not a number");
     }
   }
   epoch += 1;
@@ -247,10 +269,16 @@ Status EndpointAgent::connect_to_coordinator() {
   if (!ack.ok()) return ack.status();
   policy_generation_ = ack.value().policy_generation;
   topology_generation_ = ack.value().topology_generation;
+  window_.store(ack.value().max_inflight_chunks);
 
   // Only now does a second thread start reading the stream.
   control_ = std::make_unique<ControlLink>(std::move(stream));
   control_->reader = std::thread([this]() { control_reader_loop(); });
+  const Millis shortest_budget =
+      std::min<Millis>(config_.io_budget_millis, ack.value().io_budget_millis);
+  heartbeat_thread_ = std::thread([this, interval = std::max<Millis>(shortest_budget / 3, 1)]() {
+    heartbeat_loop(interval);
+  });
 
   log_message(LogLevel::INFO, "endpoint",
               config_.endpoint_id.value() + " registered with topology generation " +
@@ -327,6 +355,7 @@ Status EndpointAgent::stop() {
     for (MovementWorker& transfer : transfers) {
       if (transfer.thread.joinable()) transfer.thread.join();
     }
+    if (heartbeat_thread_.joinable()) heartbeat_thread_.join();
     if (control_ != nullptr) {
       if (control_->reader.joinable()) control_->reader.join();
       control_.reset();
@@ -477,8 +506,8 @@ Status EndpointAgent::serve_data_connection(TcpConnection connection) {
     const auto entry = grants_.find(Nonce::from_digest(begin.value().nonce));
     if (entry != grants_.end()) {
       grant = entry->second.grant;
-      found_grant = !entry->second.consumed;
-      if (found_grant) entry->second.consumed = true;  // single use
+      found_grant = true;
+      grants_.erase(entry);  // single use
     }
   }
 
@@ -515,6 +544,10 @@ Status EndpointAgent::serve_data_connection(TcpConnection connection) {
     return refuse(ReasonCode::PROTOCOL_AUTH_FAILED,
                   "the authenticated peer is not the destination named by the grant");
   }
+  if (!names_process(grant.destination_incarnation, hello.value().identity)) {
+    return refuse(ReasonCode::STALE_INCARNATION,
+                  "the authenticated peer is another incarnation of the destination");
+  }
   if (grant.object.object_id != begin.value().object.object_id ||
       grant.object.generation != begin.value().object.generation ||
       grant.object.content_digest != begin.value().object.content_digest) {
@@ -535,7 +568,10 @@ Status EndpointAgent::serve_data_connection(TcpConnection connection) {
   std::uint64_t start_offset = 0;
   if (begin.value().resume_from_chunk > 0 &&
       begin.value().resume_from_chunk <= grant.object.chunk_count) {
-    const auto offset = grant.object.chunk_offset(begin.value().resume_from_chunk);
+    // A destination can hold every chunk and still lack the end of the transfer.
+    const auto offset = begin.value().resume_from_chunk == grant.object.chunk_count
+                            ? Result<std::uint64_t>(grant.object.total_bytes)
+                            : grant.object.chunk_offset(begin.value().resume_from_chunk);
     if (offset.ok() && offset.value() == begin.value().resume_from_offset) {
       start_chunk = begin.value().resume_from_chunk;
       start_offset = begin.value().resume_from_offset;
@@ -559,8 +595,12 @@ Status EndpointAgent::serve_data_connection(TcpConnection connection) {
       store_->object_data_path(grant.object.object_id, grant.object.generation), false));
 
   const std::shared_ptr<std::atomic<bool>> cancelled = cancellation_flag(grant.movement_id);
-
-  const std::uint32_t window = config_.policy.max_inflight_chunks;
+  struct FlagScope {
+    EndpointAgent& agent;
+    MovementId movement;
+    ~FlagScope() { agent.release_cancellation(movement); }
+  } flag_scope{*this, grant.movement_id};
+  const std::uint32_t window = window_.load();
   Bytes buffer(static_cast<std::size_t>(grant.object.chunk_bytes));
   std::uint64_t sent_bytes = 0;
   std::uint32_t sent_chunks = 0;
@@ -674,6 +714,8 @@ void EndpointAgent::control_reader_loop() {
         log_message(LogLevel::WARN, "endpoint",
                     "coordinator link ended: " + frame.status().to_string());
       }
+      // From here on nothing can be sent or asked over this link.
+      control_->alive.store(false, std::memory_order_release);
       // Release every worker that is waiting on an answer that can no longer
       // arrive, so shutdown never leaves a thread blocked.
       {
@@ -697,12 +739,17 @@ void EndpointAgent::control_reader_loop() {
       {
         std::lock_guard<std::mutex> lock(cancels_mutex_);
         cancellations_.clear();
+        cancelled_.clear();
       }
       if (dropped_grants > 0) {
         log_message(LogLevel::INFO, "endpoint",
                     "dropped " + std::to_string(dropped_grants) +
                         " transfer grant(s) with the coordinator session");
       }
+      // An endpoint without its coordinator can neither serve nor receive. It
+      // ends, and its supervisor starts a new incarnation.
+      const Status ended = request_shutdown();
+      (void)ended;
       break;
     }
 
@@ -745,6 +792,26 @@ std::shared_ptr<std::atomic<bool>> EndpointAgent::cancellation_flag(const Moveme
   auto flag = std::make_shared<std::atomic<bool>>(false);
   cancellations_.emplace(movement_id, flag);
   return flag;
+}
+
+void EndpointAgent::heartbeat_loop(Millis interval_millis) {
+  std::unique_lock<std::mutex> lock(wake_mutex_);
+  while (!wake_.wait_for(lock, std::chrono::milliseconds(interval_millis),
+                         [this]() { return stopping_.load(std::memory_order_acquire); })) {
+    lock.unlock();
+    CanonicalEncoder encoder("SMF-MSG-HEARTBEAT-v1");
+    const Status sent = send_control(MessageType::HEARTBEAT, encoder);
+    if (!sent.ok()) return;
+    lock.lock();
+  }
+}
+
+void EndpointAgent::release_cancellation(const MovementId& movement_id) {
+  std::lock_guard<std::mutex> lock(cancels_mutex_);
+  const auto found = cancellations_.find(movement_id);
+  if (found != cancellations_.end() && !found->second->load(std::memory_order_acquire)) {
+    cancellations_.erase(found);
+  }
 }
 
 void EndpointAgent::clear_cancellation(const MovementId& movement_id) {
@@ -797,6 +864,7 @@ Status EndpointAgent::handle_control(const Frame& frame) {
     // Acknowledgements and error reports are informational here. They are
     // recorded and never treated as a protocol violation.
     case MessageType::ANNOUNCE_ACK:
+    case MessageType::HEARTBEAT_ACK:
     case MessageType::GRANT_ACK:
     case MessageType::CANCEL_ACK:
     case MessageType::SHUTDOWN_ACK:
@@ -823,6 +891,19 @@ Status EndpointAgent::handle_control(const Frame& frame) {
 }
 
 Status EndpointAgent::on_grant(const TransferGrant& grant) {
+  // A refusal is an answer as well. Without it the coordinator would wait its
+  // whole budget and never learn the reason.
+  const Status accepted = accept_grant(grant);
+  GrantAck ack;
+  ack.nonce = Digest(grant.grant_nonce.bytes());
+  ack.code = accepted.code();
+  ack.detail = accepted.ok() ? "grant recorded" : accepted.message();
+  CanonicalEncoder encoder;
+  ack.encode(encoder);
+  return send_control(MessageType::GRANT_ACK, encoder);
+}
+
+Status EndpointAgent::accept_grant(const TransferGrant& grant) {
   SMF_RETURN_IF_ERROR(grant.verify_signature(smf::as_bytes(config_.shared_secret)));
   const Status valid = grant.validate();
   if (!valid.ok()) return valid;
@@ -833,57 +914,43 @@ Status EndpointAgent::on_grant(const TransferGrant& grant) {
   if (grant.source != config_.endpoint_id && grant.destination != config_.endpoint_id) {
     return Status(ReasonCode::AUTHORITY_MISMATCH, "the grant does not involve this endpoint");
   }
+  const bool current = grant.source == config_.endpoint_id
+                           ? grant.source_incarnation.boot() == incarnation_.boot() &&
+                                 grant.source_incarnation.epoch() == incarnation_.epoch()
+                           : grant.destination_incarnation.boot() == incarnation_.boot() &&
+                                 grant.destination_incarnation.epoch() == incarnation_.epoch();
+  if (!current) {
+    return Status(ReasonCode::STALE_INCARNATION, "the grant names another incarnation of this endpoint");
+  }
 
   GrantEntry entry;
   entry.grant = grant;
-  entry.received_unix_millis = system_clock().unix_millis();
-  {
-    std::lock_guard<std::mutex> lock(grants_mutex_);
-    if (grants_.size() >= config_.policy.max_movements_in_flight * 2U) {
-      return Status(ReasonCode::RESOURCE_EXHAUSTED, "too many live transfer grants");
-    }
-    grants_.insert_or_assign(grant.grant_nonce, entry);
+  entry.received_monotonic_millis = system_clock().monotonic_millis();
+  std::lock_guard<std::mutex> lock(grants_mutex_);
+  for (auto it = grants_.begin(); it != grants_.end();) {
+    const bool replaced = it->second.grant.movement_id == grant.movement_id;
+    const bool expired = entry.received_monotonic_millis - it->second.received_monotonic_millis >
+                         static_cast<Millis>(config_.policy.transfer_budget_millis);
+    it = replaced || expired ? grants_.erase(it) : std::next(it);
   }
-
-  GrantAck ack;
-  ack.nonce = Digest(grant.grant_nonce.bytes());
-  ack.code = ReasonCode::OK;
-  ack.detail = "grant recorded";
-  CanonicalEncoder encoder;
-  ack.encode(encoder);
-  return send_control(MessageType::GRANT_ACK, encoder);
+  if (grants_.size() >= config_.policy.max_movements_in_flight * 2U) {
+    return Status(ReasonCode::RESOURCE_EXHAUSTED, "too many live transfer grants");
+  }
+  grants_.insert_or_assign(grant.grant_nonce, std::move(entry));
+  return Status::success();
 }
 
 Status EndpointAgent::on_execute(const ExecuteMovement& message) {
-  TransferGrant grant;
-  {
-    std::lock_guard<std::mutex> lock(grants_mutex_);
-    const auto entry = grants_.find(Nonce::from_digest(message.nonce));
-    if (entry == grants_.end()) {
-      return Status(ReasonCode::AUTHORITY_MISMATCH, "no grant matches that nonce");
-    }
-    grant = entry->second.grant;
-  }
-  if (grant.destination != config_.endpoint_id) {
-    return Status(ReasonCode::NOT_AUTHORIZED, "this endpoint is not the destination of the grant");
-  }
-  if (grant.movement_id != message.movement_id || grant.attempt != message.attempt) {
-    return Status(ReasonCode::AUTHORITY_MISMATCH, "the execute request does not match the grant");
-  }
-  if (active_sessions_.load(std::memory_order_acquire) >= config_.max_concurrent_movements +
-                                                          config_.max_data_sessions) {
-    return Status(ReasonCode::RESOURCE_EXHAUSTED, "too many concurrent movements");
-  }
+  const Status started = start_transfer(message);
+  if (started.ok()) return started;
+  // The coordinator waits for the outcome of this attempt. It never started,
+  // and that is its outcome: known, not unknown.
+  return report_attempt_result(message.movement_id, message.movement_generation, message.attempt,
+                               MovementState::FAILED, started.code(), started.message(), Digest(), 0,
+                               0, Digest());
+}
 
-  {
-    std::lock_guard<std::mutex> lock(cancels_mutex_);
-    cancellations_.insert_or_assign(message.movement_id,
-                                    std::make_shared<std::atomic<bool>>(false));
-  }
-
-  // The transfer runs on its own thread so the control link keeps answering.
-  // The agent owns that thread: stop() joins it, and none starts once the
-  // agent is stopping.
+Status EndpointAgent::start_transfer(const ExecuteMovement& message) {
   std::lock_guard<std::mutex> lock(movement_workers_mutex_);
   if (stopping_.load(std::memory_order_acquire)) {
     return Status(ReasonCode::SHUTTING_DOWN, "the endpoint is shutting down");
@@ -892,50 +959,69 @@ Status EndpointAgent::on_execute(const ExecuteMovement& message) {
     if (finished->done.load(std::memory_order_acquire)) {
       finished->thread.join();
       finished = movement_workers_.erase(finished);
+    } else if (finished->attempt == message.attempt) {
+      return Status::success();  // told twice; the attempt is running
     } else {
       ++finished;
     }
   }
+  if (active_movements_.load() >= std::max<std::uint32_t>(config_.max_concurrent_movements, 1U)) {
+    return Status(ReasonCode::RESOURCE_EXHAUSTED, "too many concurrent movements");
+  }
+
+  TransferGrant grant;
+  {
+    std::lock_guard<std::mutex> grants_lock(grants_mutex_);
+    const auto entry = grants_.find(Nonce::from_digest(message.nonce));
+    if (entry == grants_.end()) {
+      return Status(ReasonCode::AUTHORITY_MISMATCH, "no grant matches that nonce");
+    }
+    grant = entry->second.grant;
+    if (grant.destination != config_.endpoint_id) {
+      return Status(ReasonCode::NOT_AUTHORIZED, "this endpoint is not the destination of the grant");
+    }
+    if (grant.movement_id != message.movement_id || grant.attempt != message.attempt) {
+      return Status(ReasonCode::AUTHORITY_MISMATCH, "the execute request does not match the grant");
+    }
+    grants_.erase(entry);  // single use
+  }
+
+  // The transfer runs on its own thread so the control link keeps answering.
+  // The agent owns that thread: stop() joins it, and none starts once the
+  // agent is stopping. A cancellation that arrived first is still in force.
   movement_workers_.emplace_back();
   MovementWorker& slot = movement_workers_.back();
-  slot.thread = std::thread([this, &slot, movement_id = message.movement_id,
-                             attempt = message.attempt,
-                             nonce = Nonce::from_digest(message.nonce)]() {
-    execute_movement_worker(movement_id, attempt, nonce);
+  slot.attempt = message.attempt;
+  active_movements_.fetch_add(1);
+  slot.thread = std::thread([this, &slot, grant = std::move(grant), attempt = message.attempt]() {
+    execute_movement_worker(grant, attempt);
     slot.done.store(true, std::memory_order_release);
   });
   return Status::success();
 }
 
-void EndpointAgent::execute_movement_worker(MovementId movement_id, TransferAttemptId attempt,
-                                            Nonce nonce) {
-  TransferGrant grant;
-  {
-    std::lock_guard<std::mutex> lock(grants_mutex_);
-    const auto entry = grants_.find(nonce);
-    if (entry == grants_.end()) {
-      return;
-    }
-    grant = entry->second.grant;
-  }
-
+void EndpointAgent::execute_movement_worker(const TransferGrant& grant,
+                                            const TransferAttemptId& attempt) {
   const Status status = run_transfer(grant, attempt);
   if (!status.ok()) {
+    active_movements_.fetch_sub(1);  // before the report: the next order may follow at once
     log_message(LogLevel::WARN, "endpoint",
-                "transfer " + movement_id.hex().substr(0, 12) + " failed: " + status.to_string());
+                "transfer " + grant.movement_id.hex().substr(0, 12) + " failed: " + status.to_string());
     const Status reported =
-        report_attempt_result(movement_id, grant.movement_generation, attempt,
+        report_attempt_result(grant.movement_id, grant.movement_generation, attempt,
                               status.code() == ReasonCode::CANCELLED_BY_OPERATOR
                                   ? MovementState::CANCELLED
                                   : MovementState::FAILED,
                               status.code(), status.message(), Digest(), 0, 0, Digest());
     (void)reported;
   }
+  release_cancellation(grant.movement_id);
 }
 
-Status EndpointAgent::run_transfer(const TransferGrant& grant, const TransferAttemptId& attempt) {
+Result<SocketAddress> EndpointAgent::locate_source(const TransferGrant& grant) {
   // Resolve where the source is serving data. The topology answer is the only
   // place a peer address comes from; it is never taken from the grant.
+  const std::lock_guard<std::mutex> one_question(topology_query_mutex_);
   CanonicalEncoder topology_request_encoder;
   TopologyRequest topology_request;
   topology_request.encode(topology_request_encoder);
@@ -969,19 +1055,23 @@ Status EndpointAgent::run_transfer(const TransferGrant& grant, const TransferAtt
   const auto topology = decode_message<TopologyReport>(topology_frame);
   if (!topology.ok()) return topology.status();
 
-  SocketAddress source_address;
-  bool found = false;
   for (const EndpointRegistration& registration : topology.value().endpoints) {
-    if (registration.endpoint == grant.source) {
-      source_address = registration.data_address;
-      found = true;
-      break;
+    if (registration.endpoint != grant.source) continue;
+    if (registration.incarnation.boot() != grant.source_incarnation.boot() ||
+        registration.incarnation.epoch() != grant.source_incarnation.epoch()) {
+      return Status(ReasonCode::STALE_INCARNATION, "the source restarted after the grant was issued");
     }
+    return registration.data_address;
   }
-  if (!found) {
-    return Status(ReasonCode::ENDPOINT_NOT_FOUND,
-                  "the coordinator does not list the source endpoint");
+  return Status(ReasonCode::ENDPOINT_NOT_FOUND, "the coordinator does not list the source endpoint");
+}
+
+Status EndpointAgent::run_transfer(const TransferGrant& grant, const TransferAttemptId& attempt) {
+  if (cancellation_flag(grant.movement_id)->load(std::memory_order_acquire)) {
+    return Status(ReasonCode::CANCELLED_BY_OPERATOR, "the movement was cancelled before it started");
   }
+  const auto source_address = locate_source(grant);
+  if (!source_address.ok()) return source_address.status();
 
   // ---- open the staging writer first: it decides where to resume ----
   auto writer = StagingWriter::begin(*store_, grant.movement_id, grant.movement_generation, attempt,
@@ -989,7 +1079,7 @@ Status EndpointAgent::run_transfer(const TransferGrant& grant, const TransferAtt
   if (!writer.ok()) return writer.status();
   StagingWriter staging = std::move(writer).value();
 
-  auto connection = TcpConnection::connect(source_address, config_.io_budget_millis);
+  auto connection = TcpConnection::connect(source_address.value(), config_.io_budget_millis);
   if (!connection.ok()) return connection.status();
 
   // The data connection is listed for as long as this transfer reads it, so
@@ -1043,6 +1133,11 @@ Status EndpointAgent::run_transfer(const TransferGrant& grant, const TransferAtt
   const auto key = verify_hello_response(smf::as_bytes(config_.shared_secret), hello.value(),
                                          hello_ack.value());
   if (!key.ok()) return key.status();
+  if (hello_ack.value().identity.endpoint != grant.source ||
+      !names_process(grant.source_incarnation, hello_ack.value().identity)) {
+    return Status(ReasonCode::STALE_INCARNATION,
+                  "the peer that answered is not the source incarnation the grant names");
+  }
   stream.codec().set_session_key(key.value().view());
 
   DataBegin begin;
@@ -1070,11 +1165,18 @@ Status EndpointAgent::run_transfer(const TransferGrant& grant, const TransferAtt
     return Status(ack.value().code, ack.value().detail);
   }
   if (ack.value().resume_from_chunk != staging.resume_from_chunk()) {
-    // The source refused the resume point, so the staged bytes are not usable.
+    // The source did not take the declared prefix. Answered with zero it sends
+    // the object from the start, so the staged bytes make way for it.
     staging.abort();
-    clear_cancellation(grant.movement_id);
-    return Status(ReasonCode::RESUME_INCOMPATIBLE,
-                  "the source refused the resume point declared by the destination");
+    SMF_RETURN_IF_ERROR(store_->discard_staging(grant.movement_id));
+    if (ack.value().resume_from_chunk != 0) {
+      return Status(ReasonCode::RESUME_INCOMPATIBLE,
+                    "the source resumes at another point than the destination declared");
+    }
+    auto clean = StagingWriter::begin(*store_, grant.movement_id, grant.movement_generation, attempt,
+                                      grant.object);
+    if (!clean.ok()) return clean.status();
+    staging = std::move(clean).value();
   }
 
   const std::shared_ptr<std::atomic<bool>> cancel_flag = cancellation_flag(grant.movement_id);
@@ -1151,7 +1253,7 @@ Status EndpointAgent::run_transfer(const TransferGrant& grant, const TransferAtt
     }
     ++since_ack;
 
-    if (since_ack >= config_.policy.max_inflight_chunks) {
+    if (since_ack >= window_.load()) {
       since_ack = 0;
       DataChunkAck chunk_ack;
       chunk_ack.movement_id = grant.movement_id;
@@ -1206,10 +1308,14 @@ Status EndpointAgent::run_transfer(const TransferGrant& grant, const TransferAtt
   // Bytes exist and hash correctly here, but that is not authority: the
   // coordinator still verifies independently and then asks for the commit
   // barrier. The reported state is BYTES_ARRIVED, never COMMITTED.
-  return report_attempt_result(grant.movement_id, grant.movement_generation, attempt,
-                               MovementState::BYTES_ARRIVED, ReasonCode::OK,
-                               "bytes arrived and verified locally", digest.value(),
-                               grant.object.total_bytes, grant.object.chunk_count, Digest());
+  active_movements_.fetch_sub(1);
+  const Status reported =
+      report_attempt_result(grant.movement_id, grant.movement_generation, attempt,
+                            MovementState::BYTES_ARRIVED, ReasonCode::OK,
+                            "bytes arrived and verified locally", digest.value(),
+                            grant.object.total_bytes, grant.object.chunk_count, Digest());
+  (void)reported;  // without a link there is nobody to tell
+  return Status::success();
 }
 
 // ---------------------------------------------------------------------------
@@ -1263,6 +1369,14 @@ Status EndpointAgent::publish_file(StateKind kind, std::string name, StateGenera
   std::filesystem::copy_file(source_file, temporary,
                              std::filesystem::copy_options::overwrite_existing, error);
   if (error) return Status(ReasonCode::STORE_IO_ERROR, "could not copy the object into the store");
+  // The digest was taken from the source file. What gets published is the copy.
+  const auto copied = digest_file(temporary);
+  if (!copied.ok() || copied.value() != content) {
+    std::filesystem::remove(temporary, error);
+    return copied.ok() ? Status(ReasonCode::CONTENT_DIGEST_MISMATCH,
+                                "the file changed while it was being published")
+                       : copied.status();
+  }
   return finalize_publication(value, temporary);
 }
 
@@ -1296,20 +1410,37 @@ Status EndpointAgent::publish_bytes(StateKind kind, std::string name, StateGener
   const std::filesystem::path temporary = directory / "data.import";
   SMF_RETURN_IF_ERROR(atomic_replace_file(temporary, contents, true));
   SMF_RETURN_IF_ERROR(finalize_publication(value, temporary));
-  if (descriptor_out != nullptr) *descriptor_out = value;
+  if (descriptor_out != nullptr) {
+    // Published earlier already, the version keeps the descriptor of its marker.
+    const auto marker = store_->read_commit_marker(value.object_id, value.generation);
+    *descriptor_out = marker.ok() ? marker.value().object : value;
+  }
   return Status::success();
 }
 
 Status EndpointAgent::finalize_publication(const StateObjectDescriptor& value,
                                            const std::filesystem::path& staged) {
   std::error_code error;
+  // A committed version is never replaced by other content. The same content
+  // again is the same publication, for instance after a restart.
+  const auto committed = store_->read_commit_marker(value.object_id, value.generation);
+  if (committed.ok()) {
+    const bool same = committed.value().object.same_version(value);
+    const auto placed = store_->digest_object(value.object_id, value.generation);
+    if (!same || (placed.ok() && placed.value() == value.content_digest)) {
+      std::filesystem::remove(staged, error);
+      return same ? Status::success()
+                  : Status(ReasonCode::COMMIT_ALREADY_EXISTS,
+                           "other content is already committed for this object version");
+    }
+  }
   SMF_RETURN_IF_ERROR(sync_existing_file(staged));
-
   const std::filesystem::path target =
       store_->object_data_path(value.object_id, value.generation);
   std::filesystem::remove(target, error);
   std::filesystem::rename(staged, target, error);
   if (error) return Status(ReasonCode::STORE_IO_ERROR, "could not place the object bytes");
+  if (committed.ok()) return Status::success();  // its marker still holds
 
   IdIssuer issuer;
   const auto origin = EndpointId::parse(kLocalOrigin);
@@ -1437,6 +1568,7 @@ Status EndpointAgent::on_commit_request(const CommitRequest& message) {
     return Status(code, detail);
   };
 
+  release_cancellation(message.movement_id);
   if (cancelled != nullptr && cancelled->load(std::memory_order_acquire)) {
     return reject(ReasonCode::MOVEMENT_CANCELLED,
                   "the movement was cancelled before the commit barrier");
@@ -1573,6 +1705,13 @@ Status EndpointAgent::on_authority_query(const AuthorityQuery& message) {
   // "verified" here means the commit marker binding checked out. It is never set
   // merely because bytes exist.
   report.verified = report.marker_present && report.authoritative;
+  // A version has one marker. Written by another movement it proves that this
+  // one did not take effect, and it must not be taken for its commit.
+  if (report.verified && authority.value().movement_id != message.movement_id) {
+    report.verified = false;
+    report.code = ReasonCode::COMMIT_ALREADY_EXISTS;
+    report.detail = "another movement committed this object version";
+  }
 
   CanonicalEncoder encoder;
   report.encode(encoder);
@@ -1610,16 +1749,17 @@ Status EndpointAgent::on_cleanup_request(const CleanupRequest& message) {
 
 Status EndpointAgent::on_cancel(const CancelRequest& message) {
   {
+    // Kept beyond the transfer it stops: the order to start, or the commit
+    // request, may still be on its way. Only so many are kept.
     std::lock_guard<std::mutex> lock(cancels_mutex_);
-    const auto found = cancellations_.find(message.movement_id);
-    if (found != cancellations_.end()) {
-      found->second->store(true, std::memory_order_release);
-    } else {
-      auto flag = std::make_shared<std::atomic<bool>>(true);
-      cancellations_.emplace(message.movement_id, flag);
+    std::shared_ptr<std::atomic<bool>>& flag = cancellations_[message.movement_id];
+    if (flag == nullptr) flag = std::make_shared<std::atomic<bool>>(false);
+    if (!flag->exchange(true, std::memory_order_acq_rel)) cancelled_.push_back(message.movement_id);
+    while (cancelled_.size() > config_.policy.max_movements_in_flight * 2U) {
+      cancellations_.erase(cancelled_.front());
+      cancelled_.pop_front();
     }
   }
-
   CancelAck ack;
   ack.movement_id = message.movement_id;
   ack.movement_generation = message.movement_generation;

@@ -33,8 +33,10 @@ Result<StateObjectDescriptor> StateObjectDescriptor::create(StateKind kind, std:
   descriptor.content_digest = content_digest;
   descriptor.total_bytes = total_bytes;
   descriptor.chunk_bytes = chunk_bytes;
-  descriptor.chunk_count =
-      total_bytes == 0 ? 0U : static_cast<std::uint32_t>(ceil_div(total_bytes, chunk_bytes));
+  // validate() refuses a chunk size of zero. It must not be divided by first.
+  descriptor.chunk_count = total_bytes == 0 || chunk_bytes == 0
+                               ? 0U
+                               : static_cast<std::uint32_t>(ceil_div(total_bytes, chunk_bytes));
   descriptor.created_unix_millis = created_unix_millis;
   descriptor.producer = std::move(producer);
 

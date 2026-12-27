@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <limits>
+#include <set>
 #include <system_error>
 
 #include "smf/codec.hpp"
@@ -205,9 +207,7 @@ Result<std::unique_ptr<MovementStore>> MovementStore::open(const MovementStoreOp
   // Sequential recovery.
   std::uint64_t offset = kFileHeaderBytes;
   std::uint64_t sequence = 0;
-  std::vector<MovementRecord> loaded;
-  std::optional<CoordinatorPersistentState> coordinator_state;
-  std::vector<MovementId> retired;
+
 
   const std::uintmax_t file_size =
       local_report.created ? static_cast<std::uintmax_t>(kFileHeaderBytes) : existing_size;
@@ -310,7 +310,7 @@ Result<std::unique_ptr<MovementStore>> MovementStore::open(const MovementStoreOp
   if (report != nullptr) *report = local_report;
 
   log_message(LogLevel::INFO, "movement-store",
-              "opened " + store->log_path_.string() + " with " +
+              "opened the movement log with " +
                   std::to_string(store->records_.size()) + " movements" +
                   (local_report.partial_tail_truncated ? " (torn tail discarded)" : ""));
   return store;
@@ -357,7 +357,16 @@ Status MovementStore::apply_record(std::uint8_t type, ByteView payload) {
   }
 }
 
-Status MovementStore::append_record(std::uint8_t type, const Bytes& payload) {
+Status MovementStore::append_record(std::uint8_t type, const Bytes& payload, bool sync) {
+  if (append_offset_ + kRecordHeaderBytes + payload.size() > options_.max_store_bytes) {
+    // The log holds every version of a record. Rewritten it holds one of each,
+    // and if that is still too much the oldest finished movements make room.
+    SMF_RETURN_IF_ERROR(compact_locked(options_.max_store_bytes / 4U * 3U));
+    if (append_offset_ + kRecordHeaderBytes + payload.size() > options_.max_store_bytes) {
+      return Status(ReasonCode::STORE_OVERSIZED, "the store has reached its configured size bound");
+    }
+  }
+  if (file_ == nullptr) SMF_RETURN_IF_ERROR(reopen_log());
   auto* handle = static_cast<FileHandle*>(file_);
   if (handle == nullptr || !handle->is_open()) {
     return Status(ReasonCode::STORE_IO_ERROR, "store file is not open");
@@ -375,11 +384,18 @@ Status MovementStore::append_record(std::uint8_t type, const Bytes& payload) {
   const Digest checksum = record_checksum(header.data(), smf::as_bytes(payload));
   std::memcpy(header.data() + 24, checksum.data(), Digest::kBytes);
 
-  SMF_RETURN_IF_ERROR(handle->seek(append_offset_));
-  SMF_RETURN_IF_ERROR(handle->write(smf::as_bytes(header)));
-  SMF_RETURN_IF_ERROR(handle->write(smf::as_bytes(payload)));
-  if (options_.sync_on_write) {
-    SMF_RETURN_IF_ERROR(handle->sync());
+  const Status written = [&]() -> Status {
+    SMF_RETURN_IF_ERROR(handle->seek(append_offset_));
+    SMF_RETURN_IF_ERROR(handle->write(smf::as_bytes(header)));
+    SMF_RETURN_IF_ERROR(handle->write(smf::as_bytes(payload)));
+    return sync && options_.sync_on_write ? handle->sync() : handle->flush();
+  }();
+  if (!written.ok()) {
+    // A part of the record may have reached the file. Behind the next, shorter
+    // record it would be garbage that no later open accepts, so it is cut off,
+    // and a log that cannot be cut is opened anew before the next one.
+    if (!handle->truncate_at(append_offset_).ok()) close_file();
+    return written;
   }
   append_offset_ += kRecordHeaderBytes + payload.size();
   log_bytes_ = append_offset_;
@@ -397,14 +413,17 @@ Status MovementStore::put(const MovementRecord& record) {
   record.encode(encoder);
 
   std::lock_guard<std::mutex> lock(mutex_);
-  SMF_RETURN_IF_ERROR(append_record(kRecordMovement, encoder.bytes()));
+  SMF_RETURN_IF_ERROR(append_record(kRecordMovement, encoder.bytes(), true));
 
   const bool is_new = records_.find(record.id) == records_.end();
   records_.insert_or_assign(record.id, record);
   if (is_new) order_.push_back(record.id);
   stats_.live_movements = records_.size();
-
-  SMF_RETURN_IF_ERROR(enforce_retention());
+  // The record is durable. History that could not be retired yet is no reason
+  // to report it as lost; the next record tries again.
+  if (const Status retained = enforce_retention(); !retained.ok()) {
+    log_message(LogLevel::WARN, "movement-store", "history was not retired: " + retained.to_string());
+  }
   stats_.bytes_on_disk = append_offset_;
   return Status::success();
 }
@@ -416,10 +435,9 @@ Status MovementStore::retire(const MovementId& id) {
   }
   CanonicalEncoder encoder;
   id.encode(encoder);
-  SMF_RETURN_IF_ERROR(append_record(kRecordRetire, encoder.bytes()));
-  records_.erase(id);
+  SMF_RETURN_IF_ERROR(append_record(kRecordRetire, encoder.bytes(), true));
+  if (records_.erase(id) > 0) stats_.retired_total += 1;
   order_.erase(std::remove(order_.begin(), order_.end(), id), order_.end());
-  stats_.retired_total += 1;
   stats_.live_movements = records_.size();
   return Status::success();
 }
@@ -488,23 +506,57 @@ Status MovementStore::enforce_retention() {
     victims.push_back(id);
     --to_retire;
   }
-  for (const MovementId& id : victims) {
+  // Each retirement is a record of its own, the flush to the device is shared.
+  Status retired = Status::success();
+  for (std::size_t index = 0; index < victims.size() && retired.ok(); ++index) {
     CanonicalEncoder encoder;
-    id.encode(encoder);
-    SMF_RETURN_IF_ERROR(append_record(kRecordRetire, encoder.bytes()));
-    records_.erase(id);
-    order_.erase(std::remove(order_.begin(), order_.end(), id), order_.end());
-    stats_.retired_total += 1;
+    victims[index].encode(encoder);
+    retired = append_record(kRecordRetire, encoder.bytes(), index + 1U == victims.size());
+    if (retired.ok() && records_.erase(victims[index]) > 0) stats_.retired_total += 1;
   }
+  order_.erase(std::remove_if(order_.begin(), order_.end(),
+                              [this](const MovementId& id) { return records_.count(id) == 0; }),
+               order_.end());
+  if (!retired.ok()) return retired;
   stats_.live_movements = records_.size();
   stats_.bytes_on_disk = append_offset_;
   return Status::success();
 }
 
+Status MovementStore::reopen_log() {
+  close_file();
+  auto handle = std::make_unique<FileHandle>();
+  SMF_RETURN_IF_ERROR(handle->open(log_path_, true));
+  SMF_RETURN_IF_ERROR(handle->truncate_at(append_offset_));
+  file_ = handle.release();
+  return Status::success();
+}
+
 Status MovementStore::compact() {
   std::lock_guard<std::mutex> lock(mutex_);
+  return compact_locked((std::numeric_limits<std::uint64_t>::max)());
+}
 
-  const std::filesystem::path temporary = log_path_.string() + ".compact";
+Status MovementStore::compact_locked(std::uint64_t keep_bytes) {
+  // Newest first: what is still under way is always kept, finished movements
+  // as long as there is room for them.
+  std::set<MovementId> dropped;
+  std::uint64_t kept_bytes = kFileHeaderBytes;
+  for (auto id = order_.rbegin(); id != order_.rend(); ++id) {
+    const auto found = records_.find(*id);
+    if (found == records_.end()) continue;
+    CanonicalEncoder encoder;
+    found->second.encode(encoder);
+    const std::uint64_t bytes = kRecordHeaderBytes + encoder.bytes().size();
+    if (found->second.is_terminal() && (kept_bytes >= keep_bytes || bytes > keep_bytes - kept_bytes)) {
+      dropped.insert(*id);
+    } else {
+      kept_bytes += bytes;
+    }
+  }
+
+  std::filesystem::path temporary = log_path_;
+  temporary += ".compact";
   std::error_code error;
   std::filesystem::remove(temporary, error);
 
@@ -539,7 +591,7 @@ Status MovementStore::compact() {
 
   for (const MovementId& id : order_) {
     const auto found = records_.find(id);
-    if (found == records_.end()) continue;
+    if (found == records_.end() || dropped.count(id) != 0) continue;
     CanonicalEncoder encoder;
     found->second.encode(encoder);
     SMF_RETURN_IF_ERROR(write_record(kRecordMovement, encoder.bytes()));
@@ -560,19 +612,27 @@ Status MovementStore::compact() {
   }
 
 #if defined(_WIN32)
-  if (!MoveFileExW(temporary.wstring().c_str(), log_path_.wstring().c_str(),
-                   MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-    std::filesystem::remove(temporary, error);
-    return Status(ReasonCode::STORE_IO_ERROR, "atomic store replacement failed");
-  }
+  const bool replaced = MoveFileExW(temporary.wstring().c_str(), log_path_.wstring().c_str(),
+                                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
 #else
   std::filesystem::rename(temporary, log_path_, error);
-  if (error) {
+  const bool replaced = !error;
+#endif
+  if (!replaced) {
+    // The old log is intact, so the store goes on with it.
     std::filesystem::remove(temporary, error);
+    const Status reopened = reopen_log();
+    (void)reopened;  // tried again by the next record
     return Status(ReasonCode::STORE_IO_ERROR, "atomic store replacement failed");
   }
-#endif
-
+  if (!dropped.empty()) {
+    for (const MovementId& id : dropped) records_.erase(id);
+    order_.erase(std::remove_if(order_.begin(), order_.end(),
+                                [&dropped](const MovementId& id) { return dropped.count(id) != 0; }),
+                 order_.end());
+    stats_.retired_total += dropped.size();
+    stats_.live_movements = records_.size();
+  }
   auto* reopened = new FileHandle();
   const Status opened = reopened->open(log_path_, true);
   if (!opened.ok()) {
@@ -596,7 +656,7 @@ Status MovementStore::save_coordinator_state(const CoordinatorPersistentState& s
   CanonicalEncoder encoder;
   state.encode(encoder);
   std::lock_guard<std::mutex> lock(mutex_);
-  SMF_RETURN_IF_ERROR(append_record(kRecordCoordinatorState, encoder.bytes()));
+  SMF_RETURN_IF_ERROR(append_record(kRecordCoordinatorState, encoder.bytes(), true));
   coordinator_state_ = state;
   return Status::success();
 }

@@ -16,7 +16,7 @@ namespace {
 
 constexpr std::size_t kCopyBufferBytes = 256U << 10;
 
-[[nodiscard]] std::string hex_of(ByteView value) { return to_hex(value); }
+
 
 void accumulate(std::uint64_t& total, std::uint64_t add) { total += add; }
 
@@ -403,6 +403,17 @@ Status ObjectStore::promote_staging(const MovementId& id,
   if (!std::filesystem::exists(source, error)) {
     return Status(ReasonCode::OBJECT_NOT_FOUND, "no staged bytes exist to promote");
   }
+  // Bytes under a commit marker are authority. A movement that has not been
+  // committed itself never replaces them.
+  if (const auto committed = read_commit_marker(object.object_id, object.generation);
+      committed.ok()) {
+    if (committed.value().content_digest != object.content_digest) {
+      return Status(ReasonCode::COMMIT_ALREADY_EXISTS,
+                    "other content is already committed for this object version");
+    }
+    const auto placed = digest_object(object.object_id, object.generation);
+    if (placed.ok() && placed.value() == object.content_digest) return discard_staging(id);
+  }
 
   const std::filesystem::path directory = object_directory(object.object_id, object.generation);
   std::filesystem::create_directories(directory, error);
@@ -745,6 +756,9 @@ Result<StagingWriter> StagingWriter::begin(const ObjectStore& store, const Movem
                                            const StateObjectDescriptor& object) {
   const Status object_status = object.validate();
   if (!object_status.ok()) return object_status;
+  if (object.total_bytes > store.options().max_object_bytes) {
+    return Status(ReasonCode::POLICY_VIOLATION, "the object exceeds the configured size bound");
+  }
 
   StagingWriter writer;
   writer.store_ = &store;
@@ -760,85 +774,79 @@ Result<StagingWriter> StagingWriter::begin(const ObjectStore& store, const Movem
   bool resumed = false;
   if (writer.journaling_) {
     const auto stored = store.load_journal(movement_id);
-    if (stored.ok()) {
-      const Status compatible = check_resume_compatible(object, stored.value().object);
-      if (compatible.ok()) {
-        writer.journal_ = stored.value();
-        if (writer.journal_.verified_chunks > 0) {
-          resumed = true;
-        }
+    if (stored.ok() && stored.value().verified_chunks > 0 &&
+        check_resume_compatible(object, stored.value().object).ok()) {
+      writer.journal_ = stored.value();
+      // Re-read the verified prefix from disk and re-hash it. A journal that
+      // claims more progress than the bytes support is discarded rather than
+      // trusted, and the transfer starts clean.
+      const Status prefix = writer.rehash_prefix();
+      resumed = prefix.ok();
+      if (!resumed) {
+        log_message(LogLevel::WARN, "object-store",
+                    "discarded the staged prefix of " + movement_id.hex().substr(0, 12) + ": " +
+                        prefix.to_string());
       }
     }
   }
-
   if (!resumed) {
+    writer.close_file();
+    writer.running_ = Sha256();
     SMF_RETURN_IF_ERROR(store.discard_staging(movement_id));
     std::filesystem::create_directories(store.staging_directory(movement_id), error);
     writer.journal_ = StagingJournal{};
     writer.journal_.movement_id = movement_id;
-    writer.journal_.movement_generation = movement_generation;
-    writer.journal_.attempt = attempt;
     writer.journal_.object = object;
-  } else {
-    writer.journal_.movement_generation = movement_generation;
-    writer.journal_.attempt = attempt;
   }
-
-  auto* handle = new FileHandle();
-  // The staging file is created on the first attempt and reused on a resume.
-  const Status opened = handle->open(store.staging_data_path(movement_id), true);
-  if (!opened.ok()) {
-    delete handle;
-    return opened;
-  }
-  writer.file_ = handle;
-  writer.open_ = true;
+  writer.journal_.movement_generation = movement_generation;
+  writer.journal_.attempt = attempt;
 
   if (resumed) {
-    // Re-read the verified prefix from disk and re-hash it. A journal that
-    // claims more progress than the bytes support is discarded rather than
-    // trusted.
-    const std::uint64_t prefix_bytes = writer.journal_.verified_bytes;
-    const auto size = handle->size();
-    if (!size.ok() || size.value() < prefix_bytes) {
-      return Status(ReasonCode::RESUME_INCOMPATIBLE,
-                    "the staged file is shorter than the journal claims");
-    }
-
-    SMF_RETURN_IF_ERROR(handle->seek(0));
-    std::uint64_t offset = 0;
-    for (std::uint32_t index = 0; index < writer.journal_.verified_chunks; ++index) {
-      const auto length = object.chunk_length(index);
-      if (!length.ok()) return length.status();
-      Bytes buffer(static_cast<std::size_t>(length.value()));
-      if (!buffer.empty()) {
-        const auto read = handle->read(ByteSpan(buffer.data(), buffer.size()));
-        if (!read.ok()) return read.status();
-        if (read.value() != buffer.size()) {
-          return Status(ReasonCode::RESUME_INCOMPATIBLE,
-                        "the staged file ended inside the verified prefix");
-        }
-      }
-      const Digest recomputed = compute_chunk_digest(object.object_id, object.generation, index,
-                                                     offset, length.value(), smf::as_bytes(buffer));
-      if (recomputed != writer.journal_.chunk_digests[index]) {
-        return Status(ReasonCode::RESUME_INCOMPATIBLE,
-                      "the staged bytes do not match the journalled chunk digest");
-      }
-      writer.running_.update(smf::as_bytes(buffer));
-      offset += length.value();
-    }
     log_message(LogLevel::INFO, "object-store",
                 "resuming " + movement_id.hex().substr(0, 12) + " at chunk " +
                     std::to_string(writer.journal_.verified_chunks));
   } else {
+    auto* handle = new FileHandle();
+    writer.file_ = handle;
+    SMF_RETURN_IF_ERROR(handle->open(store.staging_data_path(movement_id), true));
     SMF_RETURN_IF_ERROR(handle->truncate_at(0));
     if (writer.journaling_) {
       SMF_RETURN_IF_ERROR(store.save_journal(writer.journal_));
     }
   }
-
+  writer.open_ = true;
   return writer;
+}
+
+Status StagingWriter::rehash_prefix() {
+  const StateObjectDescriptor& object = journal_.object;
+  auto* handle = new FileHandle();
+  file_ = handle;
+  SMF_RETURN_IF_ERROR(handle->open(store_->staging_data_path(journal_.movement_id), true));
+  const auto size = handle->size();
+  if (!size.ok() || size.value() < journal_.verified_bytes) {
+    return Status(ReasonCode::RESUME_INCOMPATIBLE, "the staged file is shorter than the journal claims");
+  }
+  SMF_RETURN_IF_ERROR(handle->seek(0));
+  std::uint64_t offset = 0;
+  for (std::uint32_t index = 0; index < journal_.verified_chunks; ++index) {
+    const auto length = object.chunk_length(index);
+    if (!length.ok()) return length.status();
+    Bytes buffer(static_cast<std::size_t>(length.value()));
+    const auto read = handle->read(ByteSpan(buffer.data(), buffer.size()));
+    if (!read.ok()) return read.status();
+    if (read.value() != buffer.size()) {
+      return Status(ReasonCode::RESUME_INCOMPATIBLE, "the staged file ended inside the verified prefix");
+    }
+    if (compute_chunk_digest(object.object_id, object.generation, index, offset, length.value(),
+                             smf::as_bytes(buffer)) != journal_.chunk_digests[index]) {
+      return Status(ReasonCode::RESUME_INCOMPATIBLE,
+                    "the staged bytes do not match the journalled chunk digest");
+    }
+    running_.update(smf::as_bytes(buffer));
+    offset += length.value();
+  }
+  return Status::success();
 }
 
 Result<ResumeState> StagingWriter::append(std::uint32_t index, std::uint64_t offset,

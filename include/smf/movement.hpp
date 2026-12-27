@@ -104,6 +104,12 @@ struct MovementRecord {
 
 // True when the descriptor supplied by the source is no longer the version the
 // movement was authorized to move.
+// Adds an event that is not a transition. A full history drops it: the record's
+// own state and reason stay authoritative, and the last place in the chain is
+// kept for the event that ends the movement.
+void note_event(MovementRecord& record, ProvenanceEventKind kind, ReasonCode reason,
+                std::string detail, Millis now);
+
 [[nodiscard]] MovementDecision evaluate_supersession(const MovementRecord& record,
                                                      const StateObjectDescriptor& current);
 

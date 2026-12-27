@@ -6,7 +6,10 @@
 #include <algorithm>
 #include <chrono>
 #include <functional>
+#include <limits>
+#include <optional>
 #include <system_error>
+#include <tuple>
 
 #include "file_utils.hpp"
 #include "smf/chunk_plan.hpp"
@@ -56,27 +59,36 @@ Result<std::unique_ptr<Coordinator>> Coordinator::start(const CoordinatorConfig&
   // The epoch advances on every start, so a decision recorded by a previous
   // incarnation can never be mistaken for a current one.
   IncarnationEpoch epoch(1);
+  TopologyGeneration topology_generation(1);
   if (const auto previous = coordinator->store_->load_coordinator_state(); previous.ok()) {
     const auto next = previous.value().epoch.next();
-    if (next.ok()) epoch = next.value();
+    if (!next.ok()) return next.status();
+    epoch = next.value();
+    if (previous.value().topology_generation.is_set()) {
+      topology_generation = previous.value().topology_generation;
+    }
+    // A policy that is not the one of the previous incarnation is a new
+    // generation: a decision made under the old one must not look current.
+    if (previous.value().policy_generation.is_set()) {
+      coordinator->policy_.generation = previous.value().policy_generation;
+    }
+    if (coordinator->policy_.digest() != previous.value().policy_digest) {
+      const auto changed = coordinator->policy_.generation.next();
+      if (!changed.ok()) return changed.status();
+      coordinator->policy_.generation = changed.value();
+    }
   }
   IdIssuer issuer;
   const auto incarnation = EndpointIncarnation::make(config.endpoint_id, issuer.new_boot_id(), epoch);
   if (!incarnation.ok()) return incarnation.status();
   coordinator->incarnation_ = incarnation.value();
 
-  coordinator->topology_.set_coordinator(coordinator->incarnation_);
-
-  CoordinatorPersistentState state;
-  state.epoch = epoch;
-  state.policy_generation = coordinator->policy_.generation;
-  state.compatibility_generation = coordinator->compatibility_generation_;
-  state.topology_generation = coordinator->topology_.generation();
-  state.policy_digest = coordinator->policy_.digest();
-  state.last_saved_unix_millis = system_clock().unix_millis();
-  SMF_RETURN_IF_ERROR(coordinator->store_->save_coordinator_state(state));
-
+  coordinator->topology_ = TopologyView(coordinator->incarnation_, topology_generation);
   coordinator->compatibility_ = config.compatibility;
+  {
+    std::lock_guard<std::mutex> lock(coordinator->topology_mutex_);
+    SMF_RETURN_IF_ERROR(coordinator->save_state_locked());
+  }
 
   // Listeners before recovery: recovery may want to reach a destination.
   {
@@ -91,7 +103,7 @@ Result<std::unique_ptr<Coordinator>> Coordinator::start(const CoordinatorConfig&
     coordinator->admin_listener_ = std::make_unique<TcpListener>(std::move(listener).value());
   }
 
-  coordinator->recover_after_restart();
+  SMF_RETURN_IF_ERROR(coordinator->recover_after_restart());
 
   const std::uint32_t workers = config.worker_threads == 0 ? 1 : config.worker_threads;
   coordinator->workers_.reserve(workers);
@@ -108,6 +120,18 @@ Result<std::unique_ptr<Coordinator>> Coordinator::start(const CoordinatorConfig&
               "listening for endpoints on " + coordinator->endpoint_address().to_string() +
                   " and for operators on " + coordinator->admin_address().to_string());
   return coordinator;
+}
+
+Status Coordinator::save_state_locked() {
+  CoordinatorPersistentState state;
+  state.epoch = incarnation_.epoch();
+  state.policy_generation = policy_.generation;
+  state.compatibility_generation =
+      compatibility_ != nullptr ? compatibility_->generation() : CompatibilityGeneration(1);
+  state.topology_generation = topology_.generation();
+  state.policy_digest = policy_.digest();
+  state.last_saved_unix_millis = system_clock().unix_millis();
+  return store_->save_coordinator_state(state);
 }
 
 Status Coordinator::open_store() {
@@ -132,16 +156,25 @@ Status Coordinator::open_store() {
   return Status::success();
 }
 
-void Coordinator::recover_after_restart() {
+Status Coordinator::recover_after_restart() {
   // A restart invalidates every dynamic fact. Endpoints must re-register, the
   // topology generation advances, and no transfer grant survives. Movements
   // that were mid-flight therefore return conservatively.
-  topology_.reset_dynamic_state();
-
   std::uint64_t revisited = 0;
   std::uint64_t unknown = 0;
-  const auto listed = store_->list(config_.policy.max_history_records, 0);
-  if (!listed.ok()) return;
+  const auto listed = store_->list((std::numeric_limits<std::uint32_t>::max)(), 0);
+  if (!listed.ok()) return listed.status();
+  {
+    // The new generation lies above every one a decision was recorded under.
+    std::lock_guard<std::mutex> lock(topology_mutex_);
+    for (const MovementRecord& stored : listed.value()) {
+      if (stored.topology_generation > topology_.generation()) {
+        topology_ = TopologyView(incarnation_, stored.topology_generation);
+      }
+    }
+    topology_.reset_dynamic_state();
+    SMF_RETURN_IF_ERROR(save_state_locked());
+  }
 
   for (const MovementRecord& stored : listed.value()) {
     if (stored.is_terminal()) continue;
@@ -168,10 +201,9 @@ void Coordinator::recover_after_restart() {
 
     const Status applied =
         apply_transition(record, next, decision, kind, system_clock().unix_millis());
-    if (applied.ok()) {
-      const Status saved = store_->put(record);
-      (void)saved;
-    }
+    // Left as it was, the movement would have no worker and no way to be
+    // reconciled either.
+    if (applied.ok()) SMF_RETURN_IF_ERROR(store_->put(record));
   }
 
   if (revisited > 0) {
@@ -180,6 +212,7 @@ void Coordinator::recover_after_restart() {
                     std::to_string(unknown) +
                     " now require reconciliation and no endpoint is considered live");
   }
+  return Status::success();
 }
 
 SocketAddress Coordinator::endpoint_address() const {
@@ -227,7 +260,8 @@ void Coordinator::accept_loop(bool admin) {
       continue;
     }
 
-    if (active_sessions_.load(std::memory_order_acquire) >= config_.max_sessions) {
+    if (active_sessions_.load(std::memory_order_acquire) >=
+        std::min(config_.max_sessions, config_.policy.max_sessions)) {
       count([](CoordinatorCounters& c) { c.sessions_refused += 1; });
       TcpConnection refused = std::move(connection).value();
       const Status shutdown_status = refused.shutdown();
@@ -237,8 +271,17 @@ void Coordinator::accept_loop(bool admin) {
 
     active_sessions_.fetch_add(1, std::memory_order_acq_rel);
     std::lock_guard<std::mutex> lock(sessions_mutex_);
-    session_threads_.emplace_back(
-        [this, connection = std::move(connection).value(), admin]() mutable {
+    for (auto finished = session_threads_.begin(); finished != session_threads_.end();) {
+      if (finished->done.load(std::memory_order_acquire)) {
+        finished->thread.join();
+        finished = session_threads_.erase(finished);
+      } else {
+        ++finished;
+      }
+    }
+    SessionThread& slot = session_threads_.emplace_back();
+    slot.thread = std::thread(
+        [this, &slot, connection = std::move(connection).value(), admin]() mutable {
           const Status status = [&]() -> Status {
             return session_loop(std::move(connection), admin);
           }();
@@ -246,6 +289,7 @@ void Coordinator::accept_loop(bool admin) {
             log_message(LogLevel::DEBUG, "coordinator", "session ended: " + status.to_string());
           }
           active_sessions_.fetch_sub(1, std::memory_order_acq_rel);
+          slot.done.store(true, std::memory_order_release);
         });
   }
 }
@@ -333,6 +377,8 @@ Status Coordinator::session_loop(TcpConnection connection, bool admin) {
 
   auto link = std::make_shared<ControlLink>(std::move(stream));
   link->endpoint = hello.value().identity.endpoint;
+  link->incarnation = EndpointIncarnation(hello.value().identity.endpoint, hello.value().identity.boot,
+                                          hello.value().identity.epoch);
 
   for (;;) {
     auto frame = link->stream.receive();
@@ -393,6 +439,13 @@ Status Coordinator::session_loop(TcpConnection connection, bool admin) {
     for (const EndpointId& endpoint : registered) {
       const Status removed = topology_.mark_dead(endpoint);
       (void)removed;
+    }
+    if (!registered.empty()) {
+      const Status saved = save_state_locked();
+      if (!saved.ok()) {
+        log_message(LogLevel::WARN, "coordinator",
+                    "the topology generation was not made durable: " + saved.to_string());
+      }
     }
   }
   return Status::success();
@@ -511,9 +564,14 @@ void Coordinator::release(const std::shared_ptr<ControlLink>& link, const std::s
   link->pending.erase(key);
 }
 
+Millis Coordinator::transfer_budget() const {
+  return std::max<Millis>(config_.io_budget_millis, config_.policy.transfer_budget_millis);
+}
+
 Result<Frame> Coordinator::await(const std::shared_ptr<ControlLink>& link, const std::string& key,
-                                 std::future<Frame>& future, const char* what) {
-  if (future.wait_for(std::chrono::milliseconds(config_.io_budget_millis)) !=
+                                 std::future<Frame>& future, const char* what,
+                                 Millis budget_millis) {
+  if (future.wait_for(std::chrono::milliseconds(budget_millis)) !=
       std::future_status::ready) {
     release(link, key);
     return Status(ReasonCode::IO_TIMEOUT, std::string("the endpoint did not answer ") + what);
@@ -526,7 +584,8 @@ Result<Frame> Coordinator::await(const std::shared_ptr<ControlLink>& link, const
 }
 
 Result<Frame> Coordinator::request(const std::shared_ptr<ControlLink>& link, const std::string& key,
-                                   MessageType type, const CanonicalEncoder& payload) {
+                                   MessageType type, const CanonicalEncoder& payload,
+                                   Millis budget_millis) {
   auto reserved = reserve(link, key);
   if (!reserved.ok()) return reserved.status();
   std::future<Frame> future = std::move(reserved).value();
@@ -536,7 +595,7 @@ Result<Frame> Coordinator::request(const std::shared_ptr<ControlLink>& link, con
     release(link, key);
     return sent;
   }
-  return await(link, key, future, to_string(type));
+  return await(link, key, future, to_string(type), budget_millis);
 }
 
 Digest Coordinator::digest_of_capability() const {
@@ -569,6 +628,10 @@ Status Coordinator::handle_endpoint_message(const std::shared_ptr<ControlLink>& 
       const auto incarnation = EndpointIncarnation::make(
           hint.endpoint, hint.boot, hint.epoch);
       if (!incarnation.ok()) return incarnation.status();
+      if (incarnation.value() != link->incarnation) {
+        return Status(ReasonCode::NOT_AUTHORIZED,
+                      "a session registers the endpoint incarnation it was authenticated as");
+      }
 
       EndpointRegistration registration;
       registration.endpoint = hint.endpoint;
@@ -584,7 +647,12 @@ Status Coordinator::handle_endpoint_message(const std::shared_ptr<ControlLink>& 
         std::lock_guard<std::mutex> lock(topology_mutex_);
         SMF_RETURN_IF_ERROR(topology_.put(registration, config_.policy.max_endpoints));
         const auto advanced = topology_.advance();
-        if (!advanced.ok()) return advanced.status();
+        const Status saved = advanced.ok() ? save_state_locked() : advanced.status();
+        if (!saved.ok()) {
+          const Status withdrawn = topology_.mark_dead(hint.endpoint);
+          (void)withdrawn;
+          return saved;
+        }
       }
 
       {
@@ -616,24 +684,42 @@ Status Coordinator::handle_endpoint_message(const std::shared_ptr<ControlLink>& 
     case MessageType::ANNOUNCE_OBJECT: {
       const auto message = decode_message<AnnounceObject>(frame);
       if (!message.ok()) return message.status();
-      {
-        std::lock_guard<std::mutex> lock(inventory_mutex_);
-        const auto existing = inventory_.find(message.value().descriptor.object_id);
-        if (existing != inventory_.end() &&
-            existing->second.generation > message.value().descriptor.generation) {
-          AnnounceAck ack;
-          ack.code = ReasonCode::STALE_STATE_GENERATION;
-          ack.detail = "a newer generation of this object is already announced";
-          CanonicalEncoder encoder;
-          ack.encode(encoder);
-          return push(link, MessageType::ANNOUNCE_ACK, encoder);
+      const Status recorded = [&]() -> Status {
+        const StateObjectDescriptor& announced = message.value().descriptor;
+        {
+          std::lock_guard<std::mutex> lock(links_mutex_);
+          const auto holder = links_.find(link->endpoint);
+          if (holder == links_.end() || holder->second != link) {
+            return Status(ReasonCode::STALE_SESSION,
+                          "only the session that holds the endpoint's registration announces for it");
+          }
         }
-        inventory_.insert_or_assign(message.value().descriptor.object_id, message.value().descriptor);
-        inventory_source_.insert_or_assign(message.value().descriptor.object_id, link->endpoint);
-      }
+        std::lock_guard<std::mutex> lock(inventory_mutex_);
+        const auto existing = inventory_.find(announced.object_id);
+        if (existing != inventory_.end()) {
+          if (existing->second.generation > announced.generation) {
+            return Status(ReasonCode::STALE_STATE_GENERATION,
+                          "a newer generation of this object is already announced");
+          }
+          if (existing->second.generation == announced.generation) {
+            // A generation stands for one content. Several endpoints can hold it.
+            if (existing->second.content_digest != announced.content_digest ||
+                existing->second.total_bytes != announced.total_bytes) {
+              return Status(ReasonCode::STALE_STATE_GENERATION,
+                            "other content is already announced for this generation");
+            }
+            inventory_source_[announced.object_id].insert(link->endpoint);
+            return Status::success();
+          }
+        }
+        inventory_.insert_or_assign(announced.object_id, announced);
+        inventory_source_[announced.object_id] = {link->endpoint};
+        return Status::success();
+      }();
+
       AnnounceAck ack;
-      ack.code = ReasonCode::OK;
-      ack.detail = "announced";
+      ack.code = recorded.code();
+      ack.detail = recorded.ok() ? "announced" : recorded.message();
       CanonicalEncoder encoder;
       ack.encode(encoder);
       return push(link, MessageType::ANNOUNCE_ACK, encoder);
@@ -843,6 +929,7 @@ Status Coordinator::require_running() const {
 
 Result<MovementAccepted> Coordinator::submit(const SubmitMovement& request) {
   SMF_RETURN_IF_ERROR(require_running());
+  if (stopping()) return Status(ReasonCode::SHUTTING_DOWN, "the coordinator is shutting down");
   const Status valid = request.validate();
   if (!valid.ok()) return valid;
 
@@ -861,15 +948,19 @@ Result<MovementAccepted> Coordinator::submit(const SubmitMovement& request) {
                         std::to_string(request.object_generation.value()));
     }
     const auto announcer = inventory_source_.find(request.object_id);
-    if (announcer == inventory_source_.end() || announcer->second != request.source) {
+    if (announcer == inventory_source_.end() || announcer->second.count(request.source) == 0) {
       return Status(ReasonCode::NOT_AUTHORIZED,
                     "the named source is not the endpoint that announced this object version");
     }
     object = found->second;
   }
 
-  if (object.total_bytes > config_.policy.max_object_bytes) {
+  if (object.total_bytes > config_.policy.max_object_bytes ||
+      object.total_bytes > config_.policy.max_movement_bytes) {
     return Status(ReasonCode::POLICY_VIOLATION, "the object exceeds the configured size bound");
+  }
+  if (object.kind == StateKind::UNKNOWN && !config_.policy.allow_unknown_kind) {
+    return Status(ReasonCode::POLICY_VIOLATION, "the policy moves no state of unknown kind");
   }
   if (object.chunk_bytes < config_.policy.min_chunk_bytes ||
       object.chunk_bytes > config_.policy.max_chunk_bytes) {
@@ -878,46 +969,35 @@ Result<MovementAccepted> Coordinator::submit(const SubmitMovement& request) {
   }
 
   // ---- authority checks: both endpoints must be live right now -------------
-  const auto source_registration = endpoint_registration(request.source);
+  // One view for all of it: the generation recorded is the one they were read under.
+  const auto [source_registration, destination_registration, decided_under] = [&]() {
+    std::lock_guard<std::mutex> lock(topology_mutex_);
+    return std::make_tuple(topology_.find(request.source), topology_.find(request.destination),
+                           topology_.generation());
+  }();
   if (!source_registration.ok()) return source_registration.status();
-  const auto destination_registration = endpoint_registration(request.destination);
   if (!destination_registration.ok()) return destination_registration.status();
   if (!source_registration.value().live || !destination_registration.value().live) {
     return Status(ReasonCode::ENDPOINT_NOT_LIVE, "one of the endpoints is not currently live");
   }
 
   // ---- compatibility evidence --------------------------------------------
-  CompatibilityVerdict verdict = CompatibilityVerdict::UNKNOWN;
-  std::string compatibility_note =
-      "no compatibility provider is configured, so the verdict is explicitly unknown";
-  if (compatibility_ != nullptr) {
-    const auto evidence = compatibility_->query(object, request.destination);
-    if (!evidence.ok()) {
-      if (config_.policy.require_compatibility_evidence) {
-        return Status(ReasonCode::COMPATIBILITY_EVIDENCE_MISSING, evidence.status().message());
-      }
-      compatibility_note = "no evidence is published: " + evidence.status().message();
-    } else if (!evidence.value().applies_to(object, request.destination)) {
-      if (config_.policy.require_compatibility_evidence) {
-        return Status(ReasonCode::COMPATIBILITY_STALE_EVIDENCE,
-                      "the published evidence does not bind this object version at this "
-                      "destination");
-      }
-      compatibility_note = "published evidence does not apply to this version and destination";
-    } else {
-      verdict = evidence.value().verdict;
-      compatibility_note = std::string("compatibility verdict ") + to_string(verdict);
-      compatibility_generation_ = evidence.value().generation;
-      if (verdict == CompatibilityVerdict::UNSUPPORTED) {
-        return Status(ReasonCode::COMPATIBILITY_UNSUPPORTED,
-                      "published evidence says this destination cannot use this state version");
-      }
-      if (verdict == CompatibilityVerdict::UNKNOWN &&
-          config_.policy.require_compatibility_evidence) {
-        return Status(ReasonCode::COMPATIBILITY_UNKNOWN,
-                      "published evidence is explicitly unknown, which is not support");
-      }
+  const auto compatibility = evaluate_compatibility(object, request.destination);
+  if (!compatibility.ok()) return compatibility.status();
+  const std::string& compatibility_note = compatibility.value().note;
+
+  // ---- one place among the movements in flight ---------------------------
+  struct FlightSlot {
+    std::atomic<std::uint32_t>& counter;
+    bool kept = false;
+    ~FlightSlot() {
+      if (!kept) counter.fetch_sub(1);
     }
+  };
+  const std::uint32_t in_flight = movements_in_flight_.fetch_add(1);
+  FlightSlot slot{movements_in_flight_};
+  if (in_flight >= config_.policy.max_movements_in_flight) {
+    return Status(ReasonCode::TOO_MANY_MOVEMENTS, "the configured number of movements is in flight");
   }
 
   IdIssuer issuer;
@@ -932,8 +1012,9 @@ Result<MovementAccepted> Coordinator::submit(const SubmitMovement& request) {
       destination_registration.value().incarnation.retag<DestinationIncarnationTag>();
   record.source_incarnation = source_incarnation;
   record.destination_incarnation = destination_incarnation;
-  record.compatibility_generation = compatibility_generation_;
-  record.topology_generation = topology_generation();
+  record.compatibility_generation = compatibility.value().generation;
+  record.compatibility_evidence = compatibility.value().evidence;
+  record.topology_generation = decided_under;
   record.policy_generation = policy_.generation;
   record.state = MovementState::PLANNED;
   record.last_reason = ReasonCode::OK;
@@ -968,6 +1049,7 @@ Result<MovementAccepted> Coordinator::submit(const SubmitMovement& request) {
   fault_point(fault_points::kCoordinatorAfterAuthorize);
 
   count([](CoordinatorCounters& c) { c.movements_submitted += 1; });
+  slot.kept = true;  // the worker gives it back
   enqueue(record.id);
 
   MovementAccepted accepted;
@@ -976,6 +1058,59 @@ Result<MovementAccepted> Coordinator::submit(const SubmitMovement& request) {
   accepted.code = ReasonCode::OK;
   accepted.detail = compatibility_note;
   return accepted;
+}
+
+Result<Coordinator::CompatibilityBinding> Coordinator::evaluate_compatibility(
+    const StateObjectDescriptor& object, const EndpointId& destination) {
+  CompatibilityBinding binding;
+  binding.note = "no compatibility provider is configured, so the verdict is explicitly unknown";
+  if (compatibility_ == nullptr) return binding;
+  const auto evidence = compatibility_->query(object, destination);
+  if (!evidence.ok()) {
+    if (config_.policy.require_compatibility_evidence) {
+      return Status(ReasonCode::COMPATIBILITY_EVIDENCE_MISSING, evidence.status().message());
+    }
+    binding.note = "no evidence is published: " + evidence.status().message();
+    return binding;
+  }
+  if (!evidence.value().applies_to(object, destination)) {
+    if (config_.policy.require_compatibility_evidence) {
+      return Status(ReasonCode::COMPATIBILITY_STALE_EVIDENCE,
+                    "the published evidence does not bind this object version at this "
+                    "destination");
+    }
+    binding.note = "published evidence does not apply to this version and destination";
+    return binding;
+  }
+  const CompatibilityVerdict verdict = evidence.value().verdict;
+  if (verdict == CompatibilityVerdict::UNSUPPORTED) {
+    return Status(ReasonCode::COMPATIBILITY_UNSUPPORTED,
+                  "published evidence says this destination cannot use this state version");
+  }
+  if (verdict == CompatibilityVerdict::UNKNOWN && config_.policy.require_compatibility_evidence) {
+    return Status(ReasonCode::COMPATIBILITY_UNKNOWN,
+                  "published evidence is explicitly unknown, which is not support");
+  }
+  binding.note = std::string("compatibility verdict ") + to_string(verdict);
+  binding.generation = evidence.value().generation;
+  binding.evidence = evidence.value().evidence_digest;
+  return binding;
+}
+
+MovementDecision Coordinator::still_permitted(const MovementRecord& record) {
+  {
+    std::lock_guard<std::mutex> lock(inventory_mutex_);
+    const auto current = inventory_.find(record.object.object_id);
+    if (current != inventory_.end()) {
+      const MovementDecision superseded = evaluate_supersession(record, current->second);
+      if (!superseded.ok()) return superseded;
+    }
+  }
+  const auto compatibility = evaluate_compatibility(record.object, record.destination);
+  if (!compatibility.ok()) {
+    return MovementDecision::deny(compatibility.status().code(), compatibility.status().message());
+  }
+  return MovementDecision::allow();
 }
 
 Result<MovementRecord> Coordinator::query(const MovementId& id) const {
@@ -1050,7 +1185,8 @@ Result<MovementRecord> Coordinator::cancel(const MovementId& id) {
     const auto link = find_link(endpoint);
     if (!link.ok()) continue;
     const std::string key = key_for(MessageType::CANCEL_ACK, record.id.hex());
-    const auto answer = request(link.value(), key, MessageType::CANCEL, encoder);
+    const auto answer = request(link.value(), key, MessageType::CANCEL, encoder,
+                                config_.io_budget_millis);
     (void)answer;
   }
 
@@ -1113,7 +1249,8 @@ Result<MovementRecord> Coordinator::reconcile(const MovementId& id) {
   query.encode(encoder);
 
   const std::string key = key_for(MessageType::AUTHORITY_REPORT, record.id.hex());
-  const auto answer = request(link.value(), key, MessageType::AUTHORITY_QUERY, encoder);
+  const auto answer = request(link.value(), key, MessageType::AUTHORITY_QUERY, encoder,
+                              config_.io_budget_millis);
   if (!answer.ok()) {
     return Status(ReasonCode::REVALIDATION_REQUIRED,
                   "the destination did not answer the authority query: " +
@@ -1157,16 +1294,24 @@ Result<MovementRecord> Coordinator::reconcile(const MovementId& id) {
     return record;
   }
 
-  if (!marker_present) {
+  // The one marker of this version belongs to another movement.
+  const bool marker_is_foreign =
+      marker_present && report.value().code == ReasonCode::COMMIT_ALREADY_EXISTS;
+  if (!marker_present || marker_is_foreign) {
     // The effect provably did not happen.
     const MovementState next =
         record.cancel_requested ? MovementState::CANCELLED : MovementState::FAILED;
     const ReasonCode code = record.cancel_requested ? ReasonCode::CANCELLED_BY_OPERATOR
+                            : marker_is_foreign     ? ReasonCode::COMMIT_ALREADY_EXISTS
                                                     : ReasonCode::REVALIDATION_REQUIRED;
     const Status applied = apply_transition(
         record, next,
-        MovementDecision::deny(code, "reconciliation proved that no commit marker exists at the "
-                                     "destination, so the movement did not take effect"),
+        MovementDecision::deny(
+            code, marker_is_foreign
+                      ? "reconciliation found the commit marker of another movement at the "
+                        "destination, so this movement did not take effect"
+                      : "reconciliation proved that no commit marker exists at the "
+                        "destination, so the movement did not take effect"),
         ProvenanceEventKind::RECONCILED, system_clock().unix_millis());
     if (!applied.ok()) return applied;
     SMF_RETURN_IF_ERROR(store_->put(record));
@@ -1255,6 +1400,7 @@ void Coordinator::worker_loop() {
     }
 
     const Status status = drive_movement(id);
+    movements_in_flight_.fetch_sub(1);
     if (!status.ok()) {
       log_message(LogLevel::DEBUG, "coordinator",
                   "movement " + id.hex().substr(0, 12) + " ended: " + status.to_string());
@@ -1292,6 +1438,9 @@ Status Coordinator::drive_movement(const MovementId& id) {
     return Status::success();
   }
 
+  // Set when a conclusion could not be made durable: the stored record then
+  // still shows an earlier step.
+  bool conclusion_lost = false;
   const auto fail = [&](ReasonCode code, const std::string& detail,
                         MovementState state) -> Status {
     const Status applied = apply_transition(record, state, MovementDecision::deny(code, detail),
@@ -1299,23 +1448,42 @@ Status Coordinator::drive_movement(const MovementId& id) {
                                                 ? ProvenanceEventKind::CANCELLED
                                                 : (state == MovementState::SUPERSEDED
                                                        ? ProvenanceEventKind::SUPERSEDED
-                                                       : ProvenanceEventKind::FAILED),
+                                                       : (state == MovementState::OUTCOME_UNKNOWN
+                                                              ? ProvenanceEventKind::OUTCOME_UNKNOWN
+                                                              : ProvenanceEventKind::FAILED)),
                                             system_clock().unix_millis());
     if (applied.ok()) {
       const Status saved = persist(record);
       // Concluded elsewhere first: that conclusion stands, and is counted once.
       if (saved.code() == ReasonCode::ALREADY_TERMINAL) return saved;
+      if (!saved.ok()) {
+        conclusion_lost = true;
+        return saved;
+      }
     }
     count([state](CoordinatorCounters& c) {
       if (state == MovementState::CANCELLED) {
         c.movements_cancelled += 1;
       } else if (state == MovementState::SUPERSEDED) {
         c.movements_superseded += 1;
+      } else if (state == MovementState::OUTCOME_UNKNOWN) {
+        c.outcomes_unknown += 1;
       } else {
         c.movements_failed += 1;
       }
     });
     return applied;
+  };
+  // The authorization is as good as the facts it was made on. They are looked
+  // at again before anything is dispatched and before anything is committed.
+  const auto withdrawn = [&]() -> std::optional<Status> {
+    const MovementDecision permitted = still_permitted(record);
+    if (permitted.ok()) return std::nullopt;
+    return fail(permitted.code, permitted.detail,
+                permitted.code == ReasonCode::MOVEMENT_SUPERSEDED ||
+                        permitted.code == ReasonCode::STALE_STATE_GENERATION
+                    ? MovementState::SUPERSEDED
+                    : MovementState::FAILED);
   };
 
   if (record.cancel_requested) {
@@ -1357,6 +1525,7 @@ Status Coordinator::drive_movement(const MovementId& id) {
       return fail(ReasonCode::CANCELLED_BY_OPERATOR, "cancelled between attempts",
                   MovementState::CANCELLED);
     }
+    if (const std::optional<Status> ended = withdrawn()) return *ended;
 
     IdIssuer issuer;
     const TransferAttemptId attempt = issuer.new_attempt_id();
@@ -1374,8 +1543,9 @@ Status Coordinator::drive_movement(const MovementId& id) {
     grant.destination_incarnation = record.destination_incarnation;
     grant.policy_generation = record.policy_generation;
     grant.grant_nonce = issuer.new_nonce();
-    grant.max_bytes = record.object.total_bytes;
-    grant.max_chunks = record.object.chunk_count;
+    // Upper bounds, and never zero: an empty object is a valid object.
+    grant.max_bytes = std::max<std::uint64_t>(record.object.total_bytes, 1U);
+    grant.max_chunks = std::max<std::uint32_t>(record.object.chunk_count, 1U);
     grant.issued_unix_millis = system_clock().unix_millis();
     grant.effect_class =
         record.repeatable ? EffectClass::REPEATABLE : EffectClass::NON_REPEATABLE;
@@ -1390,7 +1560,8 @@ Status Coordinator::drive_movement(const MovementId& id) {
     for (const auto& endpoint : {record.source, record.destination}) {
       const auto link = endpoint == record.source ? source_link : destination_link;
       const std::string key = key_for(MessageType::GRANT_ACK, grant.grant_nonce.hex());
-      const auto answer = request(link.value(), key, MessageType::GRANT_TRANSFER, grant_encoder);
+      const auto answer = request(link.value(), key, MessageType::GRANT_TRANSFER, grant_encoder,
+                                  transfer_budget());
       if (!answer.ok()) {
         return fail(answer.status().code(),
                     "the grant could not be delivered: " + answer.status().message(),
@@ -1432,11 +1603,11 @@ Status Coordinator::drive_movement(const MovementId& id) {
         MovementDecision::allow(ReasonCode::OK,
                                 "attempt " + std::to_string(attempt_number) + " dispatched"),
         ProvenanceEventKind::ATTEMPT_STARTED, system_clock().unix_millis());
-    if (!transfer.ok()) {
+    const Status dispatched = transfer.ok() ? persist(record) : transfer;
+    if (!dispatched.ok()) {
       release(destination_link.value(), result_key);
-      return transfer;
+      return dispatched;
     }
-    SMF_RETURN_IF_ERROR(persist(record));
 
     // A late report from an earlier attempt must never be consumed as this
     // attempt's outcome, so the result is matched on both movement and attempt
@@ -1446,7 +1617,8 @@ Status Coordinator::drive_movement(const MovementId& id) {
     std::uint32_t discarded = 0;
     while (!accepted_result) {
       const auto answer =
-          await(destination_link.value(), result_key, result_future, "the attempt result");
+          await(destination_link.value(), result_key, result_future, "the attempt result",
+                transfer_budget());
       if (!answer.ok()) {
         return fail(answer.status().code(),
                     "the destination never reported an outcome: " + answer.status().message(),
@@ -1459,11 +1631,9 @@ Status Coordinator::drive_movement(const MovementId& id) {
       }
       if (decoded.value().movement_id != record.id || decoded.value().attempt != attempt) {
         ++discarded;
-        const Status noted = record.provenance.append(
-            ProvenanceEventKind::STALE_REJECTED, record.state, record.generation,
-            ReasonCode::STALE_ATTEMPT, system_clock().unix_millis(),
-            "discarded a completion that names a different movement or attempt");
-        (void)noted;
+        note_event(record, ProvenanceEventKind::STALE_REJECTED, ReasonCode::STALE_ATTEMPT,
+                   "discarded a completion that names a different movement or attempt",
+                   system_clock().unix_millis());
         if (discarded >= 4) {
           return fail(ReasonCode::STALE_ATTEMPT,
                       "only stale completions arrived for this attempt",
@@ -1481,6 +1651,12 @@ Status Coordinator::drive_movement(const MovementId& id) {
     if (result.state == MovementState::CANCELLED) {
       return fail(result.code, result.detail, MovementState::CANCELLED);
     }
+    if (result.state == MovementState::BYTES_ARRIVED &&
+        (result.bytes != record.object.total_bytes || result.chunks != record.object.chunk_count)) {
+      result.state = MovementState::FAILED;
+      result.code = ReasonCode::BYTE_COUNT_MISMATCH;
+      result.detail = "the destination reports another amount of data than the object has";
+    }
     if (result.state != MovementState::BYTES_ARRIVED) {
       record.last_reason = result.code;
       record.last_detail = result.detail;
@@ -1489,9 +1665,8 @@ Status Coordinator::drive_movement(const MovementId& id) {
                     MovementState::FAILED);
       }
       count([](CoordinatorCounters& c) { c.attempts_failed += 1; });
-      (void)record.provenance.append(ProvenanceEventKind::RETRY_SCHEDULED, record.state,
-                                     record.generation, result.code, system_clock().unix_millis(),
-                                     "retrying after: " + result.detail);
+      note_event(record, ProvenanceEventKind::RETRY_SCHEDULED, result.code,
+                 "retrying after: " + result.detail, system_clock().unix_millis());
       const Status saved = persist(record);
       if (saved.code() == ReasonCode::ALREADY_TERMINAL) return saved;
       continue;
@@ -1519,11 +1694,9 @@ Status Coordinator::drive_movement(const MovementId& id) {
       }
       // Not authority: the destination's own report is never enough. Record the
       // refusal and transfer the version again.
-      const Status noted = record.provenance.append(
-          ProvenanceEventKind::RETRY_SCHEDULED, record.state, record.generation,
-          verified.status().code(), system_clock().unix_millis(),
-          "independent verification refused the bytes: " + verified.status().message());
-      (void)noted;
+      note_event(record, ProvenanceEventKind::RETRY_SCHEDULED, verified.status().code(),
+                 "independent verification refused the bytes: " + verified.status().message(),
+                 system_clock().unix_millis());
       const Status saved_retry = persist(record);
       if (saved_retry.code() == ReasonCode::ALREADY_TERMINAL) return saved_retry;
       count([](CoordinatorCounters& c) { c.attempts_failed += 1; });
@@ -1544,6 +1717,7 @@ Status Coordinator::drive_movement(const MovementId& id) {
       return fail(ReasonCode::CANCELLED_BY_OPERATOR, "cancelled at the commit barrier",
                   MovementState::CANCELLED);
     }
+    if (const std::optional<Status> ended = withdrawn()) return *ended;
 
     // The commit barrier is claimed before the request goes out. A movement
     // that was cancelled in the meantime never reaches the destination's commit
@@ -1558,14 +1732,19 @@ Status Coordinator::drive_movement(const MovementId& id) {
       }
       committing_.insert(record.id);
     }
+    // Given up only once the outcome is recorded. If it cannot be, the stored
+    // step would let an operator cancel what the destination has committed; the
+    // next start finds the movement in flight and asks for reconciliation.
     struct CommitBarrier {
       Coordinator& owner;
       MovementId id;
+      const bool& conclusion_lost;
       ~CommitBarrier() {
+        if (conclusion_lost) return;
         std::lock_guard<std::mutex> lock(owner.movement_mutex_);
         owner.committing_.erase(id);
       }
-    } barrier{*this, record.id};
+    } barrier{*this, record.id, conclusion_lost};
 
     fault_point(fault_points::kCoordinatorBeforeCommit);
 
@@ -1580,8 +1759,9 @@ Status Coordinator::drive_movement(const MovementId& id) {
     commit.encode(commit_encoder);
 
     const std::string commit_key = key_for(MessageType::COMMIT_RESULT, record.id.hex());
-    const auto committed_answer = request(destination_link.value(), commit_key,
-                                          MessageType::COMMIT_REQUEST, commit_encoder);
+    const auto committed_answer =
+        request(destination_link.value(), commit_key, MessageType::COMMIT_REQUEST, commit_encoder,
+                transfer_budget());
     if (!committed_answer.ok()) {
       // The commit may or may not have happened. It is never assumed.
       return fail(committed_answer.status().code(),
@@ -1611,7 +1791,11 @@ Status Coordinator::drive_movement(const MovementId& id) {
         ProvenanceEventKind::COMMITTED, system_clock().unix_millis());
     if (!final_transition.ok()) return final_transition;
     record.commit_marker_digest = committed.value().marker_digest;
-    SMF_RETURN_IF_ERROR(persist(record));
+    const Status recorded = persist(record);
+    if (!recorded.ok()) {
+      conclusion_lost = true;
+      return recorded;
+    }
     count([](CoordinatorCounters& c) { c.movements_committed += 1; });
     return Status::success();
   }
@@ -1637,7 +1821,8 @@ Result<Digest> Coordinator::verify_destination(const MovementRecord& record) {
 
     const std::string key =
         key_for(MessageType::VERIFY_RESPONSE, record.id.hex() + ":" + std::to_string(index));
-    const auto answer = request(link.value(), key, MessageType::VERIFY_REQUEST, encoder);
+    const auto answer = request(link.value(), key, MessageType::VERIFY_REQUEST, encoder,
+                                transfer_budget());
     if (!answer.ok()) return answer.status();
     auto response = decode_message<VerifyResponse>(answer.value());
     if (!response.ok()) return response.status();
@@ -1767,13 +1952,13 @@ Status Coordinator::stop() {
     }
     workers_.clear();
 
-    std::vector<std::thread> sessions;
+    std::list<SessionThread> sessions;
     {
       std::lock_guard<std::mutex> lock(sessions_mutex_);
       sessions.swap(session_threads_);
     }
-    for (std::thread& session : sessions) {
-      if (session.joinable()) session.join();
+    for (SessionThread& session : sessions) {
+      if (session.thread.joinable()) session.thread.join();
     }
 
     {

@@ -127,6 +127,7 @@ class Coordinator {
   struct ControlLink {
     FrameStream stream;
     EndpointId endpoint;
+    EndpointIncarnation incarnation;  // as the session was authenticated
     std::mutex send_mutex;
     std::thread reader;
     std::atomic<bool> alive{true};
@@ -138,7 +139,9 @@ class Coordinator {
 
   [[nodiscard]] Status open_store();
   [[nodiscard]] Status require_running() const;
-  void recover_after_restart();
+  [[nodiscard]] Status recover_after_restart();
+  // Makes the epoch and the generations durable. topology_mutex_ is held.
+  [[nodiscard]] Status save_state_locked();
   void accept_loop(bool admin);
   [[nodiscard]] Status session_loop(TcpConnection connection, bool admin);
   [[nodiscard]] Status handle_endpoint_message(const std::shared_ptr<ControlLink>& link,
@@ -153,10 +156,14 @@ class Coordinator {
   [[nodiscard]] Result<std::future<Frame>> reserve(const std::shared_ptr<ControlLink>& link,
                                                    const std::string& key);
   [[nodiscard]] Result<Frame> await(const std::shared_ptr<ControlLink>& link, const std::string& key,
-                                    std::future<Frame>& future, const char* what);
+                                    std::future<Frame>& future, const char* what,
+                                    Millis budget_millis);
   void release(const std::shared_ptr<ControlLink>& link, const std::string& key);
   [[nodiscard]] Result<Frame> request(const std::shared_ptr<ControlLink>& link, const std::string& key,
-                                      MessageType type, const CanonicalEncoder& payload);
+                                      MessageType type, const CanonicalEncoder& payload,
+                                      Millis budget_millis);
+  // For answers that take as long as moving or hashing a whole object does.
+  [[nodiscard]] Millis transfer_budget() const;
   [[nodiscard]] Status push(const std::shared_ptr<ControlLink>& link, MessageType type,
                             const CanonicalEncoder& payload);
   [[nodiscard]] Digest digest_of_capability() const;
@@ -164,6 +171,16 @@ class Coordinator {
   void worker_loop();
   void enqueue(const MovementId& id);
   [[nodiscard]] Status drive_movement(const MovementId& id);
+  struct CompatibilityBinding {
+    CompatibilityGeneration generation{1};
+    Digest evidence;
+    std::string note;
+  };
+  [[nodiscard]] Result<CompatibilityBinding> evaluate_compatibility(const StateObjectDescriptor& object,
+                                                                    const EndpointId& destination);
+  // Whether what a movement was authorized for still holds: its object version
+  // is the newest one announced, and compatibility was not withdrawn.
+  [[nodiscard]] MovementDecision still_permitted(const MovementRecord& record);
 
   [[nodiscard]] Result<MovementRecord> authorize(const MovementRecord& record);
   [[nodiscard]] Result<Digest> verify_destination(const MovementRecord& record);
@@ -185,13 +202,16 @@ class Coordinator {
   mutable std::mutex topology_mutex_;
   TopologyView topology_;
   std::shared_ptr<CompatibilityProvider> compatibility_;
-  CompatibilityGeneration compatibility_generation_{1};
 
   std::unique_ptr<TcpListener> endpoint_listener_;
   std::unique_ptr<TcpListener> admin_listener_;
   std::thread endpoint_accept_thread_;
   std::thread admin_accept_thread_;
-  std::vector<std::thread> session_threads_;
+  struct SessionThread {
+    std::thread thread;
+    std::atomic<bool> done{false};
+  };
+  std::list<SessionThread> session_threads_;
   // The connection of every session being served, registered or not, so that
   // request_shutdown() can end a read that is waiting on a silent peer.
   std::list<TcpConnection> session_connections_;
@@ -205,7 +225,7 @@ class Coordinator {
   // own store, not authority: it only says which version may be asked for.
   mutable std::mutex inventory_mutex_;
   std::map<StateObjectId, StateObjectDescriptor> inventory_;
-  std::map<StateObjectId, EndpointId> inventory_source_;
+  std::map<StateObjectId, std::set<EndpointId>> inventory_source_;
 
   std::mutex queue_mutex_;
   std::condition_variable queue_cv_;
@@ -213,6 +233,7 @@ class Coordinator {
   std::deque<MovementId> queue_;
   std::vector<std::thread> workers_;
   std::atomic<std::uint32_t> active_movements_{0};
+  std::atomic<std::uint32_t> movements_in_flight_{0};  // queued or being worked on
 
   // A movement is driven by one worker, and an operator can cancel or
   // reconcile it from another thread. This lock makes each of them decide on

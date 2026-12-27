@@ -34,6 +34,13 @@ add_subdirectory(concurrency)
 add_subdirectory(scale)
 add_subdirectory(resource)
 
+foreach(suite IN ITEMS model store objects endpoint coordinator)
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/contract/test_contract_${suite}.cpp")
+    smf_add_test(smf_contract_${suite} SOURCES contract/test_contract_${suite}.cpp LABELS contract)
+    target_include_directories(smf_contract_${suite} PRIVATE "${PROJECT_SOURCE_DIR}/src")
+  endif()
+endforeach()
+
 if(TARGET smf_coordinator AND TARGET smf_endpoint)
   add_subdirectory(multiprocess)
 endif()

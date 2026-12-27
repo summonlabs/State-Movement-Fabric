@@ -3,7 +3,10 @@
 
 #include "file_utils.hpp"
 
+#include <cerrno>
+#include <cstdint>
 #include <cstdio>
+#include <string>
 #include <system_error>
 
 #if defined(_WIN32)
@@ -17,6 +20,34 @@
 
 namespace smf {
 
+namespace {
+
+// path::string() throws on Windows for a name the code page of the process
+// cannot spell, and an error report must not end in an exception.
+[[nodiscard]] std::string path_text(const std::filesystem::path& path) {
+  const std::u8string text = path.u8string();
+  return std::string(reinterpret_cast<const char*>(text.data()), text.size());
+}
+
+[[nodiscard]] int seek_to(std::FILE* file, std::uint64_t offset, int origin) {
+  // long has 32 bits on Windows, objects and logs do not end there.
+#if defined(_WIN32)
+  return _fseeki64(file, static_cast<long long>(offset), origin);
+#else
+  return ::fseeko(file, static_cast<off_t>(offset), origin);
+#endif
+}
+
+[[nodiscard]] std::int64_t position_of(std::FILE* file) {
+#if defined(_WIN32)
+  return _ftelli64(file);
+#else
+  return static_cast<std::int64_t>(::ftello(file));
+#endif
+}
+
+}  // namespace
+
 FileHandle::~FileHandle() { close(); }
 
 Status FileHandle::open(const std::filesystem::path& path, bool for_write) {
@@ -27,20 +58,21 @@ Status FileHandle::open(const std::filesystem::path& path, bool for_write) {
 #if defined(_WIN32)
   FILE* handle = nullptr;
   errno_t error = _wfopen_s(&handle, path.wstring().c_str(), for_write ? L"r+b" : L"rb");
-  if (for_write && (error != 0 || handle == nullptr)) {
+  // Only a missing file is created. Any other failure leaves an existing one alone.
+  if (for_write && error == ENOENT) {
     error = _wfopen_s(&handle, path.wstring().c_str(), L"w+b");
   }
   if (error != 0 || handle == nullptr) {
-    return Status(ReasonCode::STORE_IO_ERROR, "could not open " + path.string());
+    return Status(ReasonCode::STORE_IO_ERROR, "could not open " + path_text(path));
   }
   file_ = handle;
 #else
   file_ = std::fopen(path.string().c_str(), for_write ? "r+b" : "rb");
-  if (file_ == nullptr && for_write) {
+  if (file_ == nullptr && for_write && errno == ENOENT) {
     file_ = std::fopen(path.string().c_str(), "w+b");
   }
   if (file_ == nullptr) {
-    return Status(ReasonCode::STORE_IO_ERROR, "could not open " + path.string());
+    return Status(ReasonCode::STORE_IO_ERROR, "could not open " + path_text(path));
   }
 #endif
   return Status::success();
@@ -74,6 +106,13 @@ Result<std::size_t> FileHandle::read(ByteSpan buffer) {
   return read_count;
 }
 
+Status FileHandle::flush() {
+  if (file_ != nullptr && std::fflush(static_cast<std::FILE*>(file_)) != 0) {
+    return Status(ReasonCode::STORE_IO_ERROR, "flush failed");
+  }
+  return Status::success();
+}
+
 Status FileHandle::sync() {
   if (file_ == nullptr) return Status::success();
   if (std::fflush(static_cast<std::FILE*>(file_)) != 0) {
@@ -93,7 +132,7 @@ Status FileHandle::sync() {
 
 Status FileHandle::seek(std::uint64_t offset) {
   if (file_ == nullptr) return Status(ReasonCode::STORE_IO_ERROR, "file is not open");
-  if (std::fseek(static_cast<std::FILE*>(file_), static_cast<long>(offset), SEEK_SET) != 0) {
+  if (seek_to(static_cast<std::FILE*>(file_), offset, SEEK_SET) != 0) {
     return Status(ReasonCode::STORE_IO_ERROR, "seek failed");
   }
   return Status::success();
@@ -118,14 +157,14 @@ Status FileHandle::truncate_at(std::uint64_t offset) {
 
 Result<std::uint64_t> FileHandle::size() {
   if (file_ == nullptr) return Status(ReasonCode::STORE_IO_ERROR, "file is not open");
-  const long current = std::ftell(static_cast<std::FILE*>(file_));
+  const std::int64_t current = position_of(static_cast<std::FILE*>(file_));
   if (current < 0) return Status(ReasonCode::STORE_IO_ERROR, "tell failed");
-  if (std::fseek(static_cast<std::FILE*>(file_), 0, SEEK_END) != 0) {
+  if (seek_to(static_cast<std::FILE*>(file_), 0, SEEK_END) != 0) {
     return Status(ReasonCode::STORE_IO_ERROR, "seek to end failed");
   }
-  const long end = std::ftell(static_cast<std::FILE*>(file_));
+  const std::int64_t end = position_of(static_cast<std::FILE*>(file_));
   if (end < 0) return Status(ReasonCode::STORE_IO_ERROR, "tell failed");
-  if (std::fseek(static_cast<std::FILE*>(file_), current, SEEK_SET) != 0) {
+  if (seek_to(static_cast<std::FILE*>(file_), static_cast<std::uint64_t>(current), SEEK_SET) != 0) {
     return Status(ReasonCode::STORE_IO_ERROR, "seek back failed");
   }
   return static_cast<std::uint64_t>(end);
@@ -198,16 +237,16 @@ Status sync_existing_file(const std::filesystem::path& path) {
 
 Status atomic_replace_file(const std::filesystem::path& target, ByteView contents, bool sync_to_disk) {
   std::error_code error;
-  const std::filesystem::path temporary = target.string() + ".tmp-replace";
+  std::filesystem::path temporary = target;
+  temporary += ".tmp-replace";
   std::filesystem::remove(temporary, error);
 
   {
     FileHandle handle;
     SMF_RETURN_IF_ERROR(handle.open(temporary, true));
     SMF_RETURN_IF_ERROR(handle.write(contents));
-    if (sync_to_disk) {
-      SMF_RETURN_IF_ERROR(handle.sync());
-    }
+    // A write that only failed in the buffer must not replace the target either.
+    SMF_RETURN_IF_ERROR(sync_to_disk ? handle.sync() : handle.flush());
     handle.close();
   }
 

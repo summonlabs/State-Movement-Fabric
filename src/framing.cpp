@@ -310,6 +310,10 @@ Status FrameCodec::verify(const FrameHeader& header, ByteView payload, std::uint
       return Status(ReasonCode::PROTOCOL_STATE_VIOLATION,
                     "handshake messages must not be marked authenticated");
     }
+    if (key_.has_value()) {
+      return Status(ReasonCode::PROTOCOL_STATE_VIOLATION,
+                    "an unauthenticated handshake message arrived in a keyed session");
+    }
   } else {
     if (!authenticated) {
       return Status(ReasonCode::PROTOCOL_HANDSHAKE_REQUIRED,

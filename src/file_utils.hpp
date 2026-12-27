@@ -30,6 +30,8 @@ class FileHandle {
 
   [[nodiscard]] Status write(ByteView data);
   [[nodiscard]] Result<std::size_t> read(ByteSpan buffer);
+  // Hands buffered bytes to the operating system, without forcing them to the device.
+  [[nodiscard]] Status flush();
   [[nodiscard]] Status sync();
   [[nodiscard]] Status seek(std::uint64_t offset);
   [[nodiscard]] Status truncate_at(std::uint64_t offset);

@@ -214,6 +214,11 @@ Recovery rules:
   is fatal: the store refuses to open rather than partially applying a damaged file;
 * a refused open never modifies the file and always releases the exclusive lock.
 
+The log stays inside `max_store_bytes`. When the next record does not fit, the log is rewritten
+with one version of each record, and the oldest finished movements make room if that is not
+enough. A movement that is under way is never dropped: a store that holds nothing else refuses the
+record with `STORE_OVERSIZED`.
+
 An acknowledgement never precedes the durability point it claims: the coordinator persists a
 transition before it reports it.
 
@@ -342,6 +347,7 @@ to diagnose. Seeded property suites print the reproduction seed and iteration on
 | `smf_scale_store` | 1 000 / 10 000 / 100 000 durable records with measured insert, reopen, and keyed lookup; retention bounds; keyed topology lookup. |
 | `smf_resource_closure` | Staging released on promotion, targeted cleanup, quarantine, failed-transfer residue, repeated store and endpoint lifecycles, coordinator session and thread accounting. |
 | `smf_multiprocess_movement` | Real coordinator and endpoint processes, real byte transfer, kills at chosen barriers, reconciliation, cancellation, restart conservatism. |
+| `smf_contract_model`, `smf_contract_store`, `smf_contract_objects`, `smf_contract_endpoint`, `smf_contract_coordinator` | The contract cases of records and frames, the movement log, staging and commit markers, the endpoint under a scripted coordinator, and the coordinator with scripted endpoints. |
 | `smf_cuda_device_state` | Real device memory as a state source, moved over loopback TCP and committed exactly once. |
 
 ## Scale and benchmark results

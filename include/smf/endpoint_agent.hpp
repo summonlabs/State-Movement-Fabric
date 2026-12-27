@@ -130,10 +130,11 @@ class EndpointAgent {
 
   struct ControlLink;
 
+  // A grant leaves the table when it is used, when a newer attempt of its
+  // movement replaces it, or when no transfer can be waiting for it any more.
   struct GrantEntry {
     TransferGrant grant;
-    bool consumed = false;
-    Millis received_unix_millis = 0;
+    Millis received_monotonic_millis = 0;
   };
 
   [[nodiscard]] Status open_store();
@@ -145,17 +146,23 @@ class EndpointAgent {
   void accept_loop();
   void session_worker_loop();
   void control_reader_loop();
+  // Keeps both ends of an idle coordinator link inside their read budget.
+  void heartbeat_loop(Millis interval_millis);
 
   [[nodiscard]] Status handle_control(const Frame& frame);
   [[nodiscard]] Status on_grant(const TransferGrant& grant);
+  [[nodiscard]] Status accept_grant(const TransferGrant& grant);
   [[nodiscard]] Status on_execute(const ExecuteMovement& message);
+  [[nodiscard]] Status start_transfer(const ExecuteMovement& message);
   [[nodiscard]] Status on_commit_request(const CommitRequest& message);
   [[nodiscard]] Status on_verify_request(const VerifyRequest& message);
   [[nodiscard]] Status on_authority_query(const AuthorityQuery& message);
   [[nodiscard]] Status on_cleanup_request(const CleanupRequest& message);
   [[nodiscard]] Status on_cancel(const CancelRequest& message);
 
-  void execute_movement_worker(MovementId movement_id, TransferAttemptId attempt, Nonce nonce);
+  void execute_movement_worker(const TransferGrant& grant, const TransferAttemptId& attempt);
+  // Asks the coordinator where the source of a grant serves its data.
+  [[nodiscard]] Result<SocketAddress> locate_source(const TransferGrant& grant);
   [[nodiscard]] Status run_transfer(const TransferGrant& grant, const TransferAttemptId& attempt);
 
   [[nodiscard]] Status send_control(MessageType type, const CanonicalEncoder& payload);
@@ -168,6 +175,8 @@ class EndpointAgent {
 
   [[nodiscard]] std::shared_ptr<std::atomic<bool>> cancellation_flag(const MovementId& movement_id);
   void clear_cancellation(const MovementId& movement_id);
+  // Forgets the flag of a transfer that ended, unless it was cancelled.
+  void release_cancellation(const MovementId& movement_id);
 
   EndpointAgentConfig config_;
   EndpointIncarnation incarnation_;
@@ -189,6 +198,7 @@ class EndpointAgent {
   // outlives the agent it works on and no read is left to run out its budget.
   struct MovementWorker {
     std::thread thread;
+    TransferAttemptId attempt;
     std::atomic<bool> done{false};
   };
   std::mutex movement_workers_mutex_;
@@ -199,11 +209,20 @@ class EndpointAgent {
   std::condition_variable queue_cv_;
   std::deque<TcpConnection> session_queue_;
 
+  // One topology question at a time: the answers carry no name to tell them
+  // apart, and concurrent transfers have to wait for each other here.
+  std::mutex topology_query_mutex_;
+  std::thread heartbeat_thread_;
+  // Chunks in flight between acknowledgements. Both ends of a transfer have to
+  // count alike, so it is the value the coordinator announced.
+  std::atomic<std::uint32_t> window_{1};
+
   mutable std::mutex grants_mutex_;
   std::map<Nonce, GrantEntry> grants_;
 
   mutable std::mutex cancels_mutex_;
   std::map<MovementId, std::shared_ptr<std::atomic<bool>>> cancellations_;
+  std::deque<MovementId> cancelled_;  // oldest first, bounded
 
   mutable std::mutex counters_mutex_;
   EndpointCounters counters_;

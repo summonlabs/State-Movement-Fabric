@@ -160,6 +160,50 @@ const char* describe_transitions(MovementState from) noexcept {
   return "unrecognized";
 }
 
+namespace {
+
+// A detail as a record can hold it: valid text, cut at a character boundary. A
+// longer one would make the record itself invalid, and the step it explains
+// could never become durable.
+[[nodiscard]] std::string recordable(std::string detail) {
+  if (!is_valid_utf8(as_bytes(detail))) {
+    for (char& c : detail) {
+      if ((static_cast<unsigned char>(c) & 0x80U) != 0) c = '?';
+    }
+  }
+  if (detail.size() > kMaxDetailBytes) {
+    std::size_t end = kMaxDetailBytes;
+    while (end > 0 && (static_cast<unsigned char>(detail[end]) & 0xC0U) == 0x80U) --end;
+    detail.resize(end);
+  }
+  return detail;
+}
+
+// The chain explains a movement, it does not decide it: when the history is
+// full the step still stands. One place is kept for the event that ends the
+// movement.
+[[nodiscard]] Status record_event(MovementRecord& record, ProvenanceEvent event) {
+  const std::size_t kept_free = smf::is_terminal(event.state) ? 0U : 1U;
+  if (record.provenance.size() + kept_free >= record.provenance.bound()) return Status::success();
+  return record.provenance.append(std::move(event));
+}
+
+}  // namespace
+
+void note_event(MovementRecord& record, ProvenanceEventKind kind, ReasonCode reason,
+                std::string detail, Millis now) {
+  ProvenanceEvent event;
+  event.sequence = record.provenance.next_sequence();
+  event.unix_millis = now;
+  event.kind = kind;
+  event.state = record.state;
+  event.movement_generation = record.generation;
+  event.reason = reason;
+  event.detail = recordable(std::move(detail));
+  const Status noted = record_event(record, std::move(event));
+  (void)noted;
+}
+
 Status MovementRecord::validate() const {
   if (id.is_zero()) {
     return Status(ReasonCode::INVALID_ID, "movement id must not be zero");
@@ -393,15 +437,14 @@ Status apply_transition(MovementRecord& record, MovementState next, MovementDeci
   if (!legality.ok()) {
     record.last_reason = legality.code();
     record.last_detail = legality.message();
-    (void)record.provenance.append(ProvenanceEventKind::STALE_REJECTED, record.state, record.generation,
-                                   legality.code(), now, legality.message());
+    note_event(record, ProvenanceEventKind::STALE_REJECTED, legality.code(), legality.message(), now);
     return legality;
   }
 
   const auto advanced = record.generation.next();
   if (!advanced.ok()) return advanced.status();
+  decision.detail = recordable(std::move(decision.detail));
   record.generation = advanced.value();
-
   record.state = next;
   record.last_reason = decision.code;
   record.last_detail = decision.detail;
@@ -415,7 +458,7 @@ Status apply_transition(MovementRecord& record, MovementState next, MovementDeci
   event.movement_generation = record.generation;
   event.reason = decision.code;
   event.detail = decision.detail;
-  return record.provenance.append(std::move(event));
+  return record_event(record, std::move(event));
 }
 
 Status record_attempt_started(MovementRecord& record, TransferAttemptId attempt, Millis now) {
@@ -438,7 +481,7 @@ Status record_attempt_started(MovementRecord& record, TransferAttemptId attempt,
   event.reason = ReasonCode::OK;
   event.attempt = attempt;
   event.detail = "attempt " + std::to_string(record.attempt_count);
-  return record.provenance.append(std::move(event));
+  return record_event(record, std::move(event));
 }
 
 MovementDecision evaluate_supersession(const MovementRecord& record,

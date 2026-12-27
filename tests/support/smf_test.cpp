@@ -170,6 +170,7 @@ void TempDir::reset() {
 
 int run_all(int argc, char** argv) {
   std::string filter;
+  std::string only;
   bool list_only = false;
 
   for (int i = 1; i < argc; ++i) {
@@ -183,6 +184,8 @@ int run_all(int argc, char** argv) {
         return 2;
       }
       set_base_seed(seed);
+    } else if (argument == "--case" && i + 1 < argc) {
+      only = argv[++i];
     } else if (argument == "--list") {
       list_only = true;
     } else {
@@ -216,6 +219,7 @@ int run_all(int argc, char** argv) {
   for (const TestCase& test : cases) {
     const std::string full_name = std::string(test.suite) + "." + test.name;
     if (!filter.empty() && full_name.find(filter) == std::string::npos) continue;
+    if (!only.empty() && only != test.name) continue;
     ++executed;
     std::cout << "[ RUN      ] " << full_name << std::endl;
     try {
@@ -233,6 +237,11 @@ int run_all(int argc, char** argv) {
                 << std::endl;
       failures.push_back(full_name + ": unexpected non-standard exception");
     }
+  }
+
+  if (!only.empty() && executed == 0) {
+    std::cerr << "no case is named " << only << "\n";
+    return 2;
   }
 
   std::cout << "[==========] executed=" << executed << " failed=" << failures.size() << "\n";

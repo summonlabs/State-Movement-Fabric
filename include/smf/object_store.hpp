@@ -225,6 +225,8 @@ class StagingWriter {
 
  private:
   void close_file() noexcept;
+  // Opens the staged file and hashes the prefix the journal claims.
+  [[nodiscard]] Status rehash_prefix();
 
   const ObjectStore* store_ = nullptr;
   void* file_ = nullptr;

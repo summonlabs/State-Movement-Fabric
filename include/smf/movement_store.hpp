@@ -124,7 +124,12 @@ class MovementStore {
  private:
   MovementStore() = default;
 
-  [[nodiscard]] Status append_record(std::uint8_t type, const Bytes& payload);
+  [[nodiscard]] Status append_record(std::uint8_t type, const Bytes& payload, bool sync);
+  // Opens the log for the next record, right behind the last complete one.
+  [[nodiscard]] Status reopen_log();
+  // Rewrites the log. Finished movements beyond keep_bytes, oldest first, are
+  // left out of it.
+  [[nodiscard]] Status compact_locked(std::uint64_t keep_bytes);
   [[nodiscard]] Status apply_record(std::uint8_t type, ByteView payload);
   [[nodiscard]] Status enforce_retention();
   void close_file();

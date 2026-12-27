@@ -53,7 +53,7 @@ void close_native(NativeSocket socket) noexcept {
   const int error = WSAGetLastError();
   return error == WSAEWOULDBLOCK || error == WSAEINPROGRESS;
 #else
-  return errno == EWOULDBLOCK || errno == EAGAIN || errno == EINPROGRESS;
+  return errno == EWOULDBLOCK || errno == EAGAIN || errno == EINPROGRESS || errno == EINTR;
 #endif
 }
 
@@ -105,7 +105,7 @@ void close_native(NativeSocket socket) noexcept {
 void set_non_blocking(NativeSocket socket) noexcept {
 #if defined(_WIN32)
   u_long mode = 1;
-  (void)ioctlsocket(socket, FIONBIO, &mode);
+  (void)ioctlsocket(socket, static_cast<long>(FIONBIO), &mode);
 #else
   const int flags = ::fcntl(socket, F_GETFL, 0);
   if (flags >= 0) (void)::fcntl(socket, F_SETFL, flags | O_NONBLOCK);
@@ -138,6 +138,7 @@ void set_option(NativeSocket socket, int level, int name, int value) noexcept {
   entry.fd = socket;
   entry.events = static_cast<short>(for_read ? POLLIN : POLLOUT);
   const int result = ::poll(&entry, 1, timeout_millis);
+  if (result < 0 && errno == EINTR) return 0;  // a signal is no failure of the socket
   if (result <= 0) return result;
   return (entry.revents & static_cast<short>(entry.events)) != 0 ? 1 : 1;
 #endif
@@ -594,7 +595,12 @@ Result<TcpListener> TcpListener::bind(const SocketAddress& address) {
   if (socket == kInvalidNativeSocket) {
     return Status(classify_socket_error(), "listener socket creation failed");
   }
+#if defined(_WIN32)
+  // SO_REUSEADDR would let a second process take a port that is in use.
+  set_option(socket, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, 1);
+#else
   set_option(socket, SOL_SOCKET, SO_REUSEADDR, 1);
+#endif
 
   if (::bind(socket, reinterpret_cast<sockaddr*>(&storage), length) != 0) {
     const ReasonCode code = classify_socket_error();
